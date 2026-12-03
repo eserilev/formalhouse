@@ -32,7 +32,7 @@ env:
     .github/workflows/lean-proofs.yml
     .github/workflows/beacon-state-cache-proofs.yml
     .github/workflows/lean-types-proofs.yml
-
+    .github/workflows/proofs-operation-pool.yml
 jobs:
   sync:
     name: sync unstable
