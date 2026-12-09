@@ -1,0 +1,56 @@
+name: proofs-operation-pool
+
+# The Lean proofs about the checks that the operation pool relies on. The toolchain is heavy, so
+# this only runs when a translated module or the proofs change.
+on:
+  push:
+    branches:
+      - formalhouse
+    paths:
+      - 'beacon_node/operation_pool/src/lib.rs'
+      - 'beacon_node/operation_pool/src/max_cover.rs'
+      - 'beacon_node/operation_pool/src/validator_map.rs'
+      - 'consensus/state_processing/src/per_block_processing/verify_exit.rs'
+      - 'consensus/state_processing/src/per_block_processing/verify_proposer_slashing.rs'
+      - 'consensus/state_processing/src/per_block_processing/errors.rs'
+      - 'consensus/types/src/validator/validator.rs'
+      - 'consensus/types/src/core/slot_epoch.rs'
+      - 'consensus/types/src/core/slot_epoch_macros.rs'
+      - 'consensus/types/src/exit/voluntary_exit.rs'
+      - 'verification/operation_pool/**'
+      - '.github/workflows/lean-proofs.yml'
+      - '.github/workflows/proofs-operation-pool.yml'
+  pull_request:
+    paths:
+      - 'beacon_node/operation_pool/src/lib.rs'
+      - 'beacon_node/operation_pool/src/max_cover.rs'
+      - 'beacon_node/operation_pool/src/validator_map.rs'
+      - 'consensus/state_processing/src/per_block_processing/verify_exit.rs'
+      - 'consensus/state_processing/src/per_block_processing/verify_proposer_slashing.rs'
+      - 'consensus/state_processing/src/per_block_processing/errors.rs'
+      - 'consensus/types/src/validator/validator.rs'
+      - 'consensus/types/src/core/slot_epoch.rs'
+      - 'consensus/types/src/core/slot_epoch_macros.rs'
+      - 'consensus/types/src/exit/voluntary_exit.rs'
+      - 'verification/operation_pool/**'
+      - '.github/workflows/lean-proofs.yml'
+      - '.github/workflows/proofs-operation-pool.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    strategy:
+      fail-fast: false
+      matrix:
+        lib: [StateProcessing, OperationPool]
+    uses: ./.github/workflows/lean-proofs.yml
+    with:
+      proofs-dir: verification/operation_pool
+      lib: ${{ matrix.lib }}
