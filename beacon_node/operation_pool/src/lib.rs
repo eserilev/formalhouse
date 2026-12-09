@@ -836,6 +836,10 @@ impl<E: EthSpec> OperationPool<E> {
 }
 
 /// Filter up to a maximum number of operations out of an iterator.
+///
+/// Written as an explicit loop so that it can be extracted with Aeneas and proved correct in Lean
+/// (see `verification/operation_pool`). It makes the same calls to `next`, `filter` and `mapping`,
+/// in the same order, as `filter(..).take(limit).map(..).collect()`.
 fn filter_limit_operations<'a, T, V: 'a, I, F, G>(
     operations: I,
     filter: F,
@@ -848,12 +852,17 @@ where
     G: Fn(&T) -> V,
     T: Clone + 'a,
 {
-    operations
-        .into_iter()
-        .filter(|x| filter(*x))
-        .take(limit)
-        .map(mapping)
-        .collect()
+    let mut selected = Vec::new();
+    let mut operations = operations.into_iter();
+    while selected.len() < limit {
+        let Some(operation) = operations.next() else {
+            break;
+        };
+        if filter(operation) {
+            selected.push(mapping(operation));
+        }
+    }
+    selected
 }
 
 /// Remove all entries from the given hash map for which `prune_if` returns true.

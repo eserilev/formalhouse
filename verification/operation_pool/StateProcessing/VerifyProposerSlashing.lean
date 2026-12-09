@@ -1,0 +1,55 @@
+import StateProcessing.VerifyExit
+
+/-!
+# The `verify_proposer_slashing` core
+
+`verify_proposer_slashing` in
+`consensus/state_processing/src/per_block_processing/verify_proposer_slashing.rs` delegates the
+check that reads the proposer's record to `verify_proposer_is_slashable`, which is
+free of `EthSpec`. This file states what that function computes.
+
+It cannot panic: the theorem gives the returned value.
+-/
+
+open Aeneas Aeneas.Std Result
+
+namespace state_processing
+
+open types.core.slot_epoch (Epoch)
+open types.validator.validator (Validator)
+open per_block_processing.verify_proposer_slashing
+open per_block_processing.errors
+
+/-- `Validator::is_slashable_at`: not slashed, and `activation_epoch <= epoch <
+withdrawable_epoch`. -/
+theorem is_slashable_at_eq (v : Validator) (epoch : Epoch) :
+    types.validator.validator.Validator.is_slashable_at v epoch =
+      ok (decide (v.slashed = false ∧ v.activation_epoch.val ≤ epoch.val ∧
+        epoch.val < v.withdrawable_epoch.val)) := by
+  simp only [types.validator.validator.Validator.is_slashable_at, epoch_le, epoch_lt]
+  cases hs : v.slashed <;> by_cases h : v.activation_epoch.val ≤ epoch.val <;> simp [h]
+
+/-- A theorem to formally verify the function `verify_proposer_is_slashable` for every input. -/
+theorem verify_proposer_is_slashable_eq (proposer : Option Validator) (proposerIndex : U64)
+    (currentEpoch : Epoch) :
+    -- verify_proposer_is_slashable completes without panicking (could be Ok or Err) for all inputs
+    verify_proposer_is_slashable proposer proposerIndex currentEpoch = ok
+      (match proposer with
+      -- no proposer is supplied: the result is Err(ProposerUnknown)
+      | none => .Err (.Invalid (.ProposerUnknown proposerIndex))
+      -- a proposer (of type Option Validator) is supplied, let's call the validator v
+      -- if v satisfies the three conditions, then v is slashable, and the function return Ok(())
+      -- else, verify_proposer_is_slashable returns: ProposerNotSlashable
+      | some v =>
+        if v.slashed = false ∧ v.activation_epoch.val ≤ currentEpoch.val ∧
+            currentEpoch.val < v.withdrawable_epoch.val
+        then .Ok ()
+        else .Err (.Invalid (.ProposerNotSlashable proposerIndex))) := by
+  cases proposer with
+  | none => simp [verify_proposer_is_slashable, error, BlockOperationError.invalid]
+  | some v =>
+    simp only [verify_proposer_is_slashable, is_slashable_at_eq]
+    by_cases h : v.slashed = false ∧ v.activation_epoch.val ≤ currentEpoch.val ∧
+        currentEpoch.val < v.withdrawable_epoch.val <;> simp [h, BlockOperationError.invalid]
+
+end state_processing
