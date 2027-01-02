@@ -24,11 +24,13 @@ pub mod exit;
 pub mod fork;
 pub mod kzg_ext;
 pub mod light_client;
+pub mod pq_registration;
 pub mod slashing;
 pub mod state;
 pub mod sync_committee;
 pub mod validator;
 pub mod withdrawal;
+pub mod xmss_ext;
 
 // Temporary root level exports to maintain backwards compatibility for Lighthouse.
 pub use attestation::*;
@@ -43,11 +45,13 @@ pub use exit::*;
 pub use fork::*;
 pub use kzg_ext::*;
 pub use light_client::*;
+pub use pq_registration::*;
 pub use slashing::*;
 pub use state::*;
 pub use sync_committee::*;
 pub use validator::*;
 pub use withdrawal::*;
+pub use xmss_ext::*;
 
 pub mod graffiti {
     pub use crate::core::{GRAFFITI_BYTES_LEN, Graffiti, GraffitiString};

@@ -42,7 +42,13 @@ use safe_arith::SafeArith;
 use slot_clock::{SlotClock, TestingSlotClock};
 use ssz::Encode;
 use ssz_types::{ProgressiveVariableList, VariableList};
-use state_processing::{BlockReplayer, state_advance::complete_state_advance};
+use state_processing::{
+    BlockReplayer, VerifySignatures,
+    envelope_processing::{
+        verify_execution_payload_envelope, verify_execution_payload_envelope_at_slot,
+    },
+    state_advance::complete_state_advance,
+};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::convert::TryInto;
@@ -261,7 +267,7 @@ fn make_light_client_update<E: EthSpec>(
             update.signature_slot = marker_slot;
             LightClientUpdate::Fulu(update)
         }
-        ForkName::Gloas | ForkName::Heze => {
+        ForkName::Gloas | ForkName::Heze | ForkName::Izar => {
             let mut update = test_arbitrary_instance::<LightClientUpdateGloas<E>>();
             update.signature_slot = marker_slot;
             LightClientUpdate::Gloas(update)
@@ -403,7 +409,10 @@ async fn light_client_finality_update_across_next_fork() {
     };
     // The harness cannot produce the merge transition block, and light client does not support
     // Heze yet.
-    if matches!(next_fork_name, ForkName::Bellatrix | ForkName::Heze) {
+    if matches!(
+        next_fork_name,
+        ForkName::Bellatrix | ForkName::Heze | ForkName::Izar
+    ) {
         return;
     }
     // The first update of a sync committee period is the best update for that period, so start
@@ -477,6 +486,7 @@ fn set_fork_epoch(spec: &mut ChainSpec, fork_name: ForkName, epoch: Epoch) {
         ForkName::Fulu => spec.fulu_fork_epoch = Some(epoch),
         ForkName::Gloas => spec.gloas_fork_epoch = Some(epoch),
         ForkName::Heze => spec.heze_fork_epoch = Some(epoch),
+        ForkName::Izar => spec.izar_fork_epoch = Some(epoch),
     }
 }
 
@@ -1780,7 +1790,7 @@ async fn proposer_shuffling_changing_with_lookahead() {
     // XXX: This is a really nasty way to do this, but we need better test facilities in
     // MockExecutionLayer to address this.
     let deposit_request: DepositRequest = DepositRequest {
-        index: pre_deposit_state.eth1_deposit_index(),
+        index: pre_deposit_state.eth1_deposit_index().unwrap(),
         pubkey: validator_to_topup.pubkey,
         withdrawal_credentials: validator_to_topup.withdrawal_credentials,
         amount: 63_000_000_000,
@@ -2175,13 +2185,59 @@ async fn heze_block_production_across_boundary() {
 
     // Build through the first Heze epoch, ending at the first slot of the next epoch
     let last_slot = (heze_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let heze_fork_slot = heze_fork_epoch.start_slot(E::slots_per_epoch());
     let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    let (slots, later_slots) = slots.split_at(heze_fork_slot.as_usize() - 2);
     let state = harness.get_current_state();
-    let (_, _, head_block_root, head_state) = harness
-        .add_attested_blocks_at_slots(state, &slots, &all_validators)
+    let (_, _, _, state) = harness
+        .add_attested_blocks_at_slots(state, slots, &all_validators)
         .await;
 
+    // The payload of the last Gloas block has a request, which the first Heze block carries. An odd
+    // validator has eth1 withdrawal credentials.
+    let mut requests = ExecutionRequestsGloas::<E>::default();
+    requests
+        .consolidations
+        .push(harness.make_switch_to_compounding_request(1))
+        .unwrap();
+    harness
+        .execution_block_generator()
+        .set_next_execution_requests(ExecutionRequests::Gloas(requests));
+    let (_, _, head_block_root, head_state) = harness
+        .add_attested_blocks_at_slots(state, later_slots, &all_validators)
+        .await;
+
+    assert!(
+        head_state
+            .get_validator(1)
+            .unwrap()
+            .has_compounding_withdrawal_credential(&harness.spec),
+        "the first Heze block should process the consolidation request"
+    );
+
     assert_eq!(head_state.current_epoch(), heze_fork_epoch + 1);
+    let state_json = serde_json::to_value(&head_state).unwrap();
+    for field in [
+        "eth1_data",
+        "eth1_data_votes",
+        "eth1_deposit_index",
+        "deposit_requests_start_index",
+    ] {
+        assert!(
+            state_json.get(field).is_none(),
+            "Heze state contains {field}"
+        );
+    }
+    assert_eq!(head_state.get_beacon_state_leaves().len(), 44);
+    let mut active_fields = [0u8; 32];
+    active_fields[..6].copy_from_slice(&[0xff, 0xf8, 0xff, 0xef, 0xff, 0xff]);
+    assert_eq!(
+        head_state
+            .compute_current_sync_committee_proof()
+            .unwrap()
+            .last(),
+        Some(&Hash256::from(active_fields))
+    );
 
     let head_block_root: Hash256 = head_block_root.into();
     let head_block = harness
@@ -2201,6 +2257,62 @@ async fn heze_block_production_across_boundary() {
             .unwrap()
             .is_some(),
         "the Heze block's execution payload envelope should be stored"
+    );
+}
+
+/// Ensure the harness can produce and import a chain across the Izar fork boundary
+#[tokio::test]
+#[ignore = "Izar blocks cannot be produced yet"]
+async fn izar_block_production_across_boundary() {
+    let gloas_fork_epoch = Epoch::new(1);
+    let heze_fork_epoch = Epoch::new(2);
+    let izar_fork_epoch = Epoch::new(3);
+    let mut spec = ForkName::Fulu.make_genesis_spec(E::default_spec());
+    spec.gloas_fork_epoch = Some(gloas_fork_epoch);
+    spec.heze_fork_epoch = Some(heze_fork_epoch);
+    spec.izar_fork_epoch = Some(izar_fork_epoch);
+
+    let db_path = tempdir().unwrap();
+    let store = get_store_generic(&db_path, Default::default(), spec.clone());
+    let validators_keypairs =
+        types::test_utils::generate_deterministic_keypairs(LOW_VALIDATOR_COUNT);
+    let harness = TestHarness::builder(E::default())
+        .spec(spec.into())
+        .keypairs(validators_keypairs)
+        .fresh_disk_store(store)
+        .mock_execution_layer()
+        .build();
+    let all_validators = harness.get_all_validators();
+
+    // Build through the first Izar epoch, ending at the first slot of the next epoch
+    let last_slot = (izar_fork_epoch + 1).start_slot(E::slots_per_epoch());
+    let slots: Vec<Slot> = (1..=last_slot.as_u64()).map(Into::into).collect();
+    let state = harness.get_current_state();
+    let (_, _, head_block_root, head_state) = harness
+        .add_attested_blocks_at_slots(state, &slots, &all_validators)
+        .await;
+
+    assert_eq!(head_state.current_epoch(), izar_fork_epoch + 1);
+    assert!(matches!(head_state, BeaconState::Izar(_)));
+
+    let head_block_root: Hash256 = head_block_root.into();
+    let head_block = harness
+        .chain
+        .store
+        .get_blinded_block(&head_block_root)
+        .unwrap()
+        .expect("head block should be stored");
+    assert!(
+        matches!(head_block, SignedBeaconBlock::Izar(_)),
+        "the head block should be an Izar block"
+    );
+    assert!(
+        harness
+            .chain
+            .get_payload_envelope(&head_block_root)
+            .unwrap()
+            .is_some(),
+        "the Izar block's execution payload envelope should be stored"
     );
 }
 
@@ -2866,11 +2978,7 @@ async fn gloas_payload_database_invariants() {
         let (child_contents, child_envelope, child_state) = rig
             .make_block_with_envelope_on(state, child_slot, PayloadStatus::Empty)
             .await;
-        assert!(
-            !child_contents
-                .0
-                .is_parent_block_full(envelope.message.payload.block_hash)
-        );
+        assert!(!child_contents.0.is_parent_block_full(envelope.block_hash()));
         let child_root = child_contents.0.canonical_root();
         let child_state_root = child_contents.0.state_root();
         rig.process_block(child_slot, child_root, child_contents)
@@ -4394,6 +4502,334 @@ async fn reproduction_unaligned_checkpoint_sync_pruned_payload() {
     }
 }
 
+/// Range sync imports the payload envelope of an unaligned checkpoint anchor.
+#[tokio::test]
+async fn checkpoint_sync_unaligned_anchor_full_child_imports() {
+    let spec = test_spec::<E>();
+    if !spec.is_gloas_scheduled() {
+        return;
+    }
+
+    let num_initial_slots = E::slots_per_epoch() * 11;
+    let checkpoint_slot = Slot::new(E::slots_per_epoch() * 9);
+    let slots = (1..num_initial_slots)
+        .map(Slot::new)
+        .filter(|&slot| slot <= checkpoint_slot - 3 || slot > checkpoint_slot)
+        .collect::<Vec<_>>();
+
+    let temp1 = tempdir().unwrap();
+    let full_store = get_store_generic(&temp1, StoreConfig::default(), spec.clone());
+    let harness = get_harness_import_all_data_columns(full_store.clone(), LOW_VALIDATOR_COUNT);
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let genesis_state = harness.get_current_state();
+    harness
+        .add_attested_blocks_at_slots(genesis_state.clone(), &slots, &all_validators)
+        .await;
+
+    let wss_block_root = harness
+        .chain
+        .block_root_at_slot(checkpoint_slot, WhenSlotSkipped::Prev)
+        .unwrap()
+        .unwrap();
+    let wss_block = harness
+        .chain
+        .store
+        .get_full_block(&wss_block_root)
+        .unwrap()
+        .unwrap();
+    let wss_state_root = harness
+        .chain
+        .state_root_at_slot(checkpoint_slot)
+        .unwrap()
+        .unwrap();
+    let wss_state = full_store
+        .get_state(&wss_state_root, Some(checkpoint_slot), CACHE_STATE_IN_TESTS)
+        .unwrap()
+        .unwrap();
+    assert!(wss_block.slot() < checkpoint_slot);
+
+    let anchor_state = harness
+        .chain
+        .get_state(&wss_block.state_root(), Some(wss_block.slot()), false)
+        .unwrap()
+        .unwrap();
+    let split_state = &wss_state;
+    let mut anchor_header = anchor_state.latest_block_header().clone();
+    anchor_header.state_root = wss_block.state_root();
+    assert_eq!(&anchor_header, split_state.latest_block_header());
+    assert_eq!(
+        anchor_state.latest_execution_payload_bid().unwrap(),
+        split_state.latest_execution_payload_bid().unwrap()
+    );
+    assert_eq!(
+        anchor_state.payload_expected_withdrawals().unwrap(),
+        split_state.payload_expected_withdrawals().unwrap()
+    );
+    assert_eq!(
+        anchor_state.latest_block_hash().unwrap(),
+        split_state.latest_block_hash().unwrap()
+    );
+    assert_eq!(
+        anchor_state.builders().unwrap(),
+        split_state.builders().unwrap()
+    );
+    assert_eq!(anchor_state.genesis_time(), split_state.genesis_time());
+    assert_eq!(
+        anchor_state.genesis_validators_root(),
+        split_state.genesis_validators_root()
+    );
+    let wss_envelope = harness
+        .chain
+        .store
+        .get_signed_payload_envelope(&wss_block_root)
+        .unwrap()
+        .unwrap();
+    verify_execution_payload_envelope(
+        &anchor_state,
+        &wss_envelope,
+        VerifySignatures::True,
+        wss_block.state_root(),
+        &spec,
+    )
+    .unwrap();
+    verify_execution_payload_envelope_at_slot(
+        split_state,
+        &wss_envelope,
+        VerifySignatures::True,
+        wss_block.state_root(),
+        wss_block.slot(),
+        &spec,
+    )
+    .unwrap();
+
+    let child_block_root = harness
+        .chain
+        .block_root_at_slot(checkpoint_slot + 1, WhenSlotSkipped::None)
+        .unwrap()
+        .unwrap();
+    let child_block = harness
+        .chain
+        .store
+        .get_full_block(&child_block_root)
+        .unwrap()
+        .unwrap();
+    assert!(child_block.is_parent_block_full(wss_block.payload_bid_block_hash().unwrap()));
+
+    let temp2 = tempdir().unwrap();
+    let (beacon_chain, _mock) = build_checkpoint_synced_chain(
+        &temp2,
+        &harness,
+        wss_state,
+        wss_block.clone(),
+        genesis_state,
+    );
+
+    let finalized_slot = beacon_chain
+        .canonical_head
+        .cached_head()
+        .finalized_checkpoint()
+        .epoch
+        .start_slot(E::slots_per_epoch());
+    assert!(wss_block.slot() < finalized_slot);
+    assert_eq!(
+        beacon_chain.store.get_split_info().block_root,
+        wss_block_root
+    );
+    assert!(
+        !beacon_chain
+            .canonical_head
+            .fork_choice_read_lock()
+            .is_payload_received(&wss_block_root)
+    );
+
+    let finalized_epoch = finalized_slot.epoch(E::slots_per_epoch());
+    assert_eq!(
+        beacon_chain.range_sync_start_epoch(),
+        wss_block.slot().epoch(E::slots_per_epoch())
+    );
+
+    let segment = vec![
+        harness.build_range_sync_block_from_store_blobs(Some(wss_block_root), Arc::new(wss_block)),
+        harness
+            .build_range_sync_block_from_store_blobs(Some(child_block_root), Arc::new(child_block)),
+    ];
+    let result = beacon_chain
+        .process_chain_segment(segment, NotifyExecutionLayer::Yes)
+        .await;
+
+    if let beacon_chain::ChainSegmentResult::Failed { error, .. } = result {
+        panic!("chain segment failed: {error:?}");
+    }
+    let fork_choice = beacon_chain.canonical_head.fork_choice_read_lock();
+    assert!(fork_choice.is_payload_received(&wss_block_root));
+    assert!(fork_choice.contains_block(&child_block_root));
+    drop(fork_choice);
+    assert_eq!(beacon_chain.range_sync_start_epoch(), finalized_epoch);
+}
+
+fn build_checkpoint_synced_chain(
+    db_path: &TempDir,
+    harness: &TestHarness,
+    wss_state: BeaconState<E>,
+    wss_block: SignedBeaconBlock<E>,
+    genesis_state: BeaconState<E>,
+) -> (
+    Arc<BeaconChain<DiskHarnessType<E>>>,
+    execution_layer::test_utils::MockExecutionLayer<E>,
+) {
+    let spec = harness.spec.clone();
+    let store = get_store_generic(db_path, StoreConfig::default(), (*spec).clone());
+    let slot_clock = TestingSlotClock::new(
+        Slot::new(0),
+        Duration::from_secs(harness.chain.genesis_time),
+        spec.get_slot_duration(),
+    );
+    slot_clock.set_slot(harness.get_current_slot().as_u64());
+    let (shutdown_tx, _shutdown_rx) = futures::channel::mpsc::channel(1);
+    let mock = mock_execution_layer_from_parts(spec.clone(), harness.runtime.task_executor.clone());
+    let all_custody_columns = (0..spec.number_of_custody_groups).collect::<Vec<_>>();
+
+    let beacon_chain =
+        BeaconChainBuilder::<DiskHarnessType<E>>::new(MinimalEthSpec, get_kzg(&spec))
+            .chain_config(ChainConfig {
+                verify_envelope_payload_hash_on_cl: false,
+                ..ChainConfig::default()
+            })
+            .store(store)
+            .custom_spec(spec.clone())
+            .task_executor(harness.chain.task_executor.clone())
+            .weak_subjectivity_state(wss_state, wss_block, None, genesis_state)
+            .unwrap()
+            .store_migrator_config(MigratorConfig::default().blocking())
+            .slot_clock(slot_clock)
+            .shutdown_sender(shutdown_tx)
+            .event_handler(Some(ServerSentEventHandler::new_with_capacity(1)))
+            .execution_layer(Some(mock.el.clone()))
+            .ordered_custody_column_indices(all_custody_columns)
+            .rng(Box::new(StdRng::seed_from_u64(42)))
+            .build()
+            .expect("should build");
+    (Arc::new(beacon_chain), mock)
+}
+
+/// Range sync makes progress from an unaligned checkpoint anchor whose payload was withheld.
+#[tokio::test]
+async fn checkpoint_sync_unaligned_anchor_empty_child_imports() {
+    let spec = test_spec::<E>();
+    if !spec.is_gloas_scheduled() {
+        return;
+    }
+
+    let num_initial_slots = E::slots_per_epoch() * 14;
+    let checkpoint_slot = Slot::new(E::slots_per_epoch() * 9);
+    let anchor_slot = checkpoint_slot - 3;
+
+    let temp1 = tempdir().unwrap();
+    let full_store = get_store_generic(
+        &temp1,
+        StoreConfig {
+            prune_payloads: false,
+            ..StoreConfig::default()
+        },
+        spec.clone(),
+    );
+    let harness = get_harness_import_all_data_columns(full_store.clone(), LOW_VALIDATOR_COUNT);
+    let all_validators = (0..LOW_VALIDATOR_COUNT).collect::<Vec<_>>();
+    let genesis_state = harness.get_current_state();
+    let pre_anchor_slots = (1..anchor_slot.as_u64()).map(Slot::new).collect::<Vec<_>>();
+    let (_, _, _, state) = harness
+        .add_attested_blocks_at_slots(genesis_state.clone(), &pre_anchor_slots, &all_validators)
+        .await;
+
+    harness.set_current_slot(anchor_slot);
+    let (anchor_contents, _, anchor_state) =
+        harness.make_block_with_envelope(state, anchor_slot).await;
+    let wss_block = anchor_contents.0.clone();
+    let wss_block_root = wss_block.canonical_root();
+    harness
+        .process_block(anchor_slot, wss_block_root, anchor_contents)
+        .await
+        .unwrap();
+
+    let post_checkpoint_slots = (checkpoint_slot.as_u64() + 1..num_initial_slots)
+        .map(Slot::new)
+        .collect::<Vec<_>>();
+    harness
+        .add_attested_blocks_at_slots(anchor_state, &post_checkpoint_slots, &all_validators)
+        .await;
+
+    let wss_state_root = harness
+        .chain
+        .state_root_at_slot(checkpoint_slot)
+        .unwrap()
+        .unwrap();
+    let wss_state = full_store
+        .get_state(&wss_state_root, Some(checkpoint_slot), CACHE_STATE_IN_TESTS)
+        .unwrap()
+        .unwrap();
+
+    let mut blocks = post_checkpoint_slots
+        .iter()
+        .map(|&slot| {
+            let block_root = harness
+                .chain
+                .block_root_at_slot(slot, WhenSlotSkipped::None)
+                .unwrap()
+                .unwrap();
+            let block = harness
+                .chain
+                .store
+                .get_full_block(&block_root)
+                .unwrap()
+                .unwrap();
+            harness.build_range_sync_block_from_store_blobs(Some(block_root), Arc::new(block))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !blocks[0]
+            .as_block()
+            .is_parent_block_full(wss_block.payload_bid_block_hash().unwrap())
+    );
+
+    let temp2 = tempdir().unwrap();
+    let (beacon_chain, _mock) = build_checkpoint_synced_chain(
+        &temp2,
+        &harness,
+        wss_state,
+        (*wss_block).clone(),
+        genesis_state,
+    );
+
+    blocks.insert(
+        0,
+        RangeSyncBlock::new_gloas(wss_block.canonical_root(), wss_block, None).unwrap(),
+    );
+    let rest = blocks.split_off(2);
+    beacon_chain
+        .process_chain_segment(blocks, NotifyExecutionLayer::Yes)
+        .await
+        .into_block_error()
+        .unwrap();
+    assert_eq!(
+        beacon_chain.range_sync_start_epoch(),
+        anchor_slot.epoch(E::slots_per_epoch())
+    );
+
+    beacon_chain
+        .process_chain_segment(rest, NotifyExecutionLayer::Yes)
+        .await
+        .into_block_error()
+        .unwrap();
+    beacon_chain.recompute_head_at_current_slot().await;
+    let finalized_epoch = beacon_chain
+        .canonical_head
+        .cached_head()
+        .finalized_checkpoint()
+        .epoch;
+    assert!(finalized_epoch > checkpoint_slot.epoch(E::slots_per_epoch()));
+    assert_eq!(beacon_chain.range_sync_start_epoch(), finalized_epoch);
+}
+
 /// Fetch the anchor (checkpoint) block and append it to a backfill batch, so the batch
 /// exercises the anchor re-import path.
 ///
@@ -4848,7 +5284,7 @@ async fn weak_subjectivity_sync_test(
             RangeSyncBlock::Base(first_block) => {
                 let (block_root, block, data) = first_block.deconstruct();
                 let mut corrupt_block = (*block).clone();
-                *corrupt_block.signature_mut() = Signature::empty();
+                *corrupt_block.signature_bls_mut().unwrap() = Signature::empty();
                 RangeSyncBlock::Base(
                     AvailableBlock::new(
                         block_root,
@@ -4865,7 +5301,7 @@ async fn weak_subjectivity_sync_test(
                 envelope,
             } => {
                 let mut corrupt_block = (*block).clone();
-                *corrupt_block.signature_mut() = Signature::empty();
+                *corrupt_block.signature_bls_mut().unwrap() = Signature::empty();
                 RangeSyncBlock::Gloas {
                     block_root,
                     block: Arc::new(corrupt_block),
@@ -6100,13 +6536,14 @@ async fn data_info_schema_v32_migration() {
 #[tokio::test]
 async fn payload_envelope_storage_body_encoding() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let store = get_store_generic(&db_path, StoreConfig::default(), spec);
     let block_root = Hash256::repeat_byte(0x11);
 
     for payload in [
         ExecutionPayloadGloas::default(),
         ExecutionPayloadGloas {
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<E>::new(vec![
                 ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                 ProgressiveVariableList::new(vec![0x03]).unwrap(),
             ])
@@ -6122,8 +6559,8 @@ async fn payload_envelope_storage_body_encoding() {
             ..Default::default()
         },
     ] {
-        let envelope = SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: Default::default(),
                 builder_index: 42,
@@ -6131,14 +6568,14 @@ async fn payload_envelope_storage_body_encoding() {
                 parent_beacon_block_root: Hash256::repeat_byte(0x33),
             },
             signature: Signature::empty(),
-        };
+        });
         store.put_payload_envelope(&block_root, &envelope).unwrap();
         assert_eq!(
             store
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            Some(ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            Some(ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store.get_signed_payload_envelope(&block_root).unwrap(),
@@ -6150,10 +6587,11 @@ async fn payload_envelope_storage_body_encoding() {
 #[tokio::test]
 async fn payload_envelope_schema_v31_migration() {
     let db_path = tempdir().unwrap();
-    let store = get_store_generic(&db_path, StoreConfig::default(), test_spec::<E>());
+    let spec = ForkName::Gloas.make_genesis_spec(E::default_spec());
+    let store = get_store_generic(&db_path, StoreConfig::default(), spec);
     let block_root = Hash256::repeat_byte(0x11);
-    let envelope = SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+    let envelope = SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 block_hash: ExecutionBlockHash::repeat_byte(0x22),
                 ..Default::default()
@@ -6164,7 +6602,7 @@ async fn payload_envelope_schema_v31_migration() {
             parent_beacon_block_root: Hash256::repeat_byte(0x33),
         },
         signature: Signature::empty(),
-    };
+    });
 
     // Write the v30 full-envelope representation directly into `PayloadEnvelope`.
     store
@@ -6255,7 +6693,7 @@ async fn payload_envelope_schema_v31_migration_discards_finalized_empty_envelope
             assert_eq!(
                 child_contents
                     .0
-                    .is_parent_block_full(parent_envelope.message.payload.block_hash),
+                    .is_parent_block_full(parent_envelope.block_hash()),
                 parent_payload_status == PayloadStatus::Full
             );
             rig.process_block(child_slot, child_root, child_contents)
@@ -6329,17 +6767,17 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
             prune_payloads,
             ..StoreConfig::default()
         },
-        test_spec::<E>(),
+        ForkName::Gloas.make_genesis_spec(E::default_spec()),
     );
     let split_slot = Slot::new(8);
     store.set_split(split_slot, Hash256::zero(), Hash256::zero());
 
-    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelope {
-        message: ExecutionPayloadEnvelope {
+    let envelopes = [0, 7, 8, 9].map(|slot| SignedExecutionPayloadEnvelopeGloas {
+        message: ExecutionPayloadEnvelopeGloas {
             payload: ExecutionPayloadGloas {
                 slot_number: Slot::new(slot),
                 block_hash: ExecutionBlockHash::from_root(Hash256::from_low_u64_be(slot + 1)),
-                transactions: ProgressiveTransactions::new(vec![
+                transactions: ProgressiveTransactions::<E>::new(vec![
                     ProgressiveVariableList::new(vec![0x01, 0x02]).unwrap(),
                     ProgressiveVariableList::new(vec![0x03]).unwrap(),
                 ])
@@ -6361,13 +6799,14 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
         },
         signature: Signature::empty(),
     });
+    let envelopes = envelopes.map(SignedExecutionPayloadEnvelope::from);
 
     for envelope in &envelopes {
         store
             .hot_db
             .put_bytes(
                 DBColumn::PayloadBody,
-                envelope.message.beacon_block_root.as_slice(),
+                envelope.beacon_block_root().as_slice(),
                 &envelope.as_ssz_bytes(),
             )
             .unwrap();
@@ -6377,7 +6816,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
         .expect("schema upgrade to v31 should succeed");
 
     for envelope in envelopes {
-        let block_root = envelope.message.beacon_block_root;
+        let block_root = envelope.beacon_block_root();
         let summary = store
             .get_payload_envelope_summary(&block_root)
             .unwrap()
@@ -6392,8 +6831,7 @@ fn check_payload_envelope_schema_v31_migration_pruning(prune_payloads: bool) {
                 .hot_db
                 .get_bytes(DBColumn::PayloadBody, block_root.as_slice())
                 .unwrap(),
-            retain_body
-                .then(|| ExecutionPayloadBody::from(&envelope.message.payload).as_ssz_bytes())
+            retain_body.then(|| ExecutionPayloadBody::from(envelope.payload()).as_ssz_bytes())
         );
         assert_eq!(
             store

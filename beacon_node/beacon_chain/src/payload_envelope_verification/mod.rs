@@ -30,8 +30,8 @@ use strum::AsRefStr;
 use tracing::{instrument, warn};
 use types::{
     BeaconState, BeaconStateError, BuilderIndex, DataColumnSidecarList, EthSpec,
-    ExecutionBlockHash, ExecutionPayloadEnvelope, Hash256, SignedExecutionPayloadBidRef,
-    SignedExecutionPayloadEnvelope, Slot,
+    ExecutionBlockHash, ExecutionPayloadBid, ExecutionPayloadEnvelopeRef, Hash256,
+    InconsistentFork, SignedExecutionPayloadEnvelope, Slot,
 };
 
 pub mod execution_pending_envelope;
@@ -70,7 +70,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
     pub fn new<T>(
         envelope: Arc<SignedExecutionPayloadEnvelope<E>>,
         columns: DataColumnSidecarList<E>,
-        bid: SignedExecutionPayloadBidRef<E>,
+        bid: &ExecutionPayloadBid<E>,
         custody_context: &CustodyContext<T>,
     ) -> Result<Self, AvailabilityCheckError>
     where
@@ -105,7 +105,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
             if num_provided_columns != filtered_columns.len() {
                 warn!(
                     message = "More columns provided than expected",
-                    envelope = %envelope.message.payload.block_hash,
+                    envelope = %envelope.payload().block_hash,
                     num_provided_columns = %num_provided_columns,
                     columns_expected = %columns_expected,
                 );
@@ -120,7 +120,7 @@ impl<E: EthSpec> AvailableEnvelope<E> {
         } else {
             warn!(
                 message = "Custody columns provided for envelope that does not require them",
-                envelope = %envelope.message.payload.block_hash,
+                envelope = %envelope.payload().block_hash,
             );
             Ok(Self {
                 envelope,
@@ -133,8 +133,8 @@ impl<E: EthSpec> AvailableEnvelope<E> {
         &self.envelope
     }
 
-    pub fn message(&self) -> &ExecutionPayloadEnvelope<E> {
-        &self.envelope.message
+    pub fn message(&self) -> ExecutionPayloadEnvelopeRef<'_, E> {
+        self.envelope.message()
     }
 
     #[allow(clippy::type_complexity)]
@@ -209,6 +209,12 @@ impl<E: EthSpec> AvailableExecutedEnvelope<E> {
 pub enum EnvelopeError {
     /// The envelope's block root is unknown.
     BlockRootUnknown { block_root: Hash256 },
+    /// The envelope's block root is unknown and the envelope fails the checks needed to queue it
+    /// until the block arrives.
+    UnknownBlockEnvelopeRejected {
+        block_root: Hash256,
+        reason: &'static str,
+    },
     /// A validated envelope for this `block_root` has already been seen from the
     /// builder with `builder_index`, so this one is a duplicate.
     EnvelopeAlreadySeen {
@@ -221,6 +227,10 @@ pub enum EnvelopeError {
     BuilderIndexMismatch { committed_bid: u64, envelope: u64 },
     /// The envelope slot doesn't match the block
     SlotMismatch { block: Slot, envelope: Slot },
+    /// The envelope's block is from before Gloas, so it has no envelope.
+    ForkMismatch,
+    /// The envelope's variant differs from the fork of its slot.
+    InconsistentFork(InconsistentFork),
     /// The validator index is unknown
     UnknownValidator { proposer_index: u64 },
     /// The block hash doesn't match the committed bid
@@ -233,6 +243,29 @@ pub enum EnvelopeError {
     /// This must hold before the payload block hash is recomputed, since the envelope's
     /// `parent_beacon_block_root` is an input to the execution block header.
     ParentBeaconBlockRootMismatch { block: Hash256, envelope: Hash256 },
+    /// The payload's previous randao doesn't match the committed bid.
+    PrevRandaoMismatch {
+        committed_bid: Hash256,
+        envelope: Hash256,
+    },
+    /// The payload's gas limit doesn't match the committed bid.
+    GasLimitMismatch { committed_bid: u64, envelope: u64 },
+    /// The payload doesn't build on the execution block the committed bid builds on.
+    ParentHashMismatch {
+        committed_bid: ExecutionBlockHash,
+        envelope: ExecutionBlockHash,
+    },
+    /// The payload's timestamp doesn't match the block's slot.
+    IncorrectTimestamp { expected: u64, envelope: u64 },
+    /// The payload contains an empty transaction.
+    EmptyTransaction { index: usize },
+    /// The payload has more transactions than its maximum gas limit allows.
+    TooManyTransactions { count: usize, max: u64 },
+    /// The payload's withdrawals don't match the withdrawals expected by the block's post-state.
+    WithdrawalsMismatch {
+        expected: Hash256,
+        envelope: Hash256,
+    },
     /// The recomputed execution block hash (or blob versioned hashes) of the envelope's
     /// payload doesn't match its committed `block_hash`.
     InvalidPayloadHash(String),
@@ -288,8 +321,17 @@ impl EnvelopeError {
             EnvelopeError::BadSignature
             | EnvelopeError::BuilderIndexMismatch { .. }
             | EnvelopeError::SlotMismatch { .. }
+            | EnvelopeError::ForkMismatch
+            | EnvelopeError::InconsistentFork(_)
             | EnvelopeError::BlockHashMismatch { .. }
             | EnvelopeError::ParentBeaconBlockRootMismatch { .. }
+            | EnvelopeError::PrevRandaoMismatch { .. }
+            | EnvelopeError::GasLimitMismatch { .. }
+            | EnvelopeError::ParentHashMismatch { .. }
+            | EnvelopeError::IncorrectTimestamp { .. }
+            | EnvelopeError::EmptyTransaction { .. }
+            | EnvelopeError::TooManyTransactions { .. }
+            | EnvelopeError::WithdrawalsMismatch { .. }
             | EnvelopeError::InvalidPayloadHash(_)
             | EnvelopeError::ExecutionRequestsRootMismatch { .. }
             | EnvelopeError::UnknownValidator { .. }
@@ -298,6 +340,8 @@ impl EnvelopeError {
             | EnvelopeError::EnvelopeProcessingError(_) => true,
             EnvelopeError::ExecutionPayloadError(e) => e.penalize_peer(),
             EnvelopeError::BlockRootUnknown { .. }
+            // Checked against the head, which may be on another branch.
+            | EnvelopeError::UnknownBlockEnvelopeRejected { .. }
             | EnvelopeError::EnvelopeAlreadySeen { .. }
             | EnvelopeError::PriorToFinalization { .. }
             | EnvelopeError::BeaconChainError(_)
@@ -404,25 +448,24 @@ pub fn build_new_payload_request<'a, E: EthSpec>(
     envelope: &'a SignedExecutionPayloadEnvelope<E>,
     block: &'a types::SignedBeaconBlock<E>,
 ) -> Result<execution_layer::NewPayloadRequest<'a, E>, EnvelopeError> {
-    let bid = &block
+    let bid = block
         .message()
         .body()
-        .signed_execution_payload_bid()
-        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?
-        .message();
+        .execution_payload_bid()
+        .map_err(|e| EnvelopeError::BeaconChainError(Box::new(BeaconChainError::from(e))))?;
 
     let versioned_hashes = bid
-        .blob_kzg_commitments()
+        .blob_kzg_commitments
         .iter()
         .map(state_processing::per_block_processing::deneb::kzg_commitment_to_versioned_hash)
         .collect();
 
     Ok(execution_layer::NewPayloadRequest::Gloas(
         execution_layer::NewPayloadRequestGloas {
-            execution_payload: &envelope.message.payload,
+            execution_payload: envelope.payload(),
             versioned_hashes,
-            parent_beacon_block_root: envelope.message.parent_beacon_block_root,
-            execution_requests: &envelope.message.execution_requests,
+            parent_beacon_block_root: envelope.parent_beacon_block_root(),
+            execution_requests: envelope.execution_requests(),
         },
     ))
 }
@@ -450,10 +493,11 @@ mod payload_hash_tests {
     use ssz_types::ProgressiveVariableList;
     use std::marker::PhantomData;
     use types::{
-        BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, Eth1Data, ExecutionPayloadEnvelope,
-        ExecutionPayloadGloas, ExecutionPayloadRef, ExecutionRequestsGloas, ExecutionRequestsRef,
-        Graffiti, Hash256, SignedBeaconBlock, SignedExecutionPayloadBidGloas,
-        SignedExecutionPayloadEnvelope, Slot, Spec, SyncAggregate,
+        BeaconBlock, BeaconBlockBodyGloas, BeaconBlockGloas, Eth1Data,
+        ExecutionPayloadEnvelopeGloas, ExecutionPayloadGloas, ExecutionPayloadRef,
+        ExecutionRequestsGloas, ExecutionRequestsRef, Graffiti, Hash256, SignedBeaconBlock,
+        SignedExecutionPayloadBidGloas, SignedExecutionPayloadEnvelope,
+        SignedExecutionPayloadEnvelopeGloas, Slot, Spec, SyncAggregate,
     };
 
     type E = Spec;
@@ -485,7 +529,7 @@ mod payload_hash_tests {
                 _phantom: PhantomData,
             },
         });
-        SignedBeaconBlock::from_block(block, Signature::empty())
+        SignedBeaconBlock::with_empty_signature(block)
     }
 
     /// Envelope whose payload's `block_hash` is the genuinely recomputed execution block hash.
@@ -503,8 +547,8 @@ mod payload_hash_tests {
         );
         payload.block_hash = block_hash;
 
-        SignedExecutionPayloadEnvelope {
-            message: ExecutionPayloadEnvelope {
+        SignedExecutionPayloadEnvelope::Gloas(SignedExecutionPayloadEnvelopeGloas {
+            message: ExecutionPayloadEnvelopeGloas {
                 payload,
                 execution_requests: requests,
                 builder_index: 0,
@@ -512,7 +556,7 @@ mod payload_hash_tests {
                 parent_beacon_block_root,
             },
             signature: Signature::empty(),
-        }
+        })
     }
 
     #[test]
@@ -529,7 +573,7 @@ mod payload_hash_tests {
         let block = make_block(slot);
         let mut envelope = make_consistent_envelope(slot);
         // Tamper a field that only the hash recompute can catch.
-        envelope.message.payload.timestamp += 1;
+        envelope.message_mut().payload_mut().timestamp += 1;
         assert!(verify_envelope_payload_hash::<E>(&envelope, &block).is_err());
     }
 }

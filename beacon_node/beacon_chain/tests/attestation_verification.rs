@@ -21,6 +21,7 @@ use fixed_bytes::FixedBytesExtended;
 use genesis::{DEFAULT_ETH1_BLOCK_HASH, interop_genesis_state};
 use int_to_bytes::int_to_bytes32;
 use slasher::{Config as SlasherConfig, Slasher};
+use ssz::ProgressiveBitList;
 use state_processing::GloasVerificationContext;
 use state_processing::per_slot_processing;
 use std::sync::{Arc, LazyLock};
@@ -28,8 +29,8 @@ use tempfile::tempdir;
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{
-    Address, Attestation, AttestationRef, ChainSpec, Epoch, EthSpec, ForkName, Hash256,
-    SelectionProof, SignedAggregateAndProof, SingleAttestation, Slot, Spec, SubnetId,
+    Address, Attestation, AttestationGloas, AttestationRef, ChainSpec, Epoch, EthSpec, ForkName,
+    Hash256, SelectionProof, SignedAggregateAndProof, SingleAttestation, Slot, Spec, SubnetId,
     attestation::SignedAggregateAndProofRefMut, test_utils::generate_deterministic_keypair,
 };
 
@@ -162,7 +163,7 @@ fn get_valid_unaggregated_attestation<T: BeaconChainTypes>(
         committee_index: valid_attestation.committee_index().unwrap(),
         attester_index: validator_index as u64,
         data: valid_attestation.data().clone(),
-        signature: valid_attestation.signature().clone(),
+        signature: valid_attestation.signature_bls().unwrap().clone(),
     };
 
     let subnet_id = SubnetId::compute_subnet_for_single_attestation::<T::EthSpec>(
@@ -225,7 +226,8 @@ fn get_valid_aggregated_attestation<T: BeaconChainTypes>(
         &state.fork(),
         chain.genesis_validators_root,
         &chain.spec,
-    );
+    )
+    .unwrap();
 
     (signed_aggregate, aggregator_index, aggregator_sk)
 }
@@ -943,6 +945,7 @@ async fn aggregated_gossip_verification() {
                     chain.genesis_validators_root,
                     &chain.spec,
                 )
+                .unwrap()
             },
             |tester, err| {
                 let (val_index, _) = tester.non_aggregator();
@@ -1912,6 +1915,50 @@ async fn aggregated_attestation_verification_use_head_state_fork() {
             "should reject aggregates with `data.slot` >= first capella slot signed using the pre-Capella fork"
         );
     }
+}
+
+/// A Gloas aggregate must not be accepted before the Gloas fork, or it would reach the op pool and
+/// could not be packed into a pre-Gloas block.
+#[tokio::test]
+async fn gloas_aggregate_before_gloas_fork() {
+    let tester = GossipTester::new().await;
+    let fork_name = tester
+        .harness
+        .chain
+        .spec
+        .fork_name_at_slot::<E>(tester.slot());
+    if !fork_name.electra_enabled() || fork_name.gloas_enabled() {
+        return;
+    }
+
+    let Attestation::Electra(attestation) = tester
+        .valid_aggregate
+        .message()
+        .aggregate()
+        .clone_as_attestation()
+    else {
+        panic!("expected an Electra aggregate");
+    };
+    let gloas_attestation = Attestation::Gloas(AttestationGloas {
+        aggregation_bits: ProgressiveBitList::from_bytes(attestation.aggregation_bits.into_bytes())
+            .unwrap(),
+        data: attestation.data,
+        signature: attestation.signature,
+        committee_bits: attestation.committee_bits,
+    });
+    let (aggregate, _, _) =
+        get_valid_aggregated_attestation(&tester.harness.chain, gloas_attestation);
+
+    let err = tester
+        .harness
+        .chain
+        .verify_aggregated_attestation_for_gossip(&aggregate)
+        .err()
+        .expect("should reject the Gloas aggregate");
+    assert!(
+        matches!(err, AttnError::AggregateFromFutureFork { .. }),
+        "got {err:?}"
+    );
 }
 
 /// [New in Gloas]: Tests that unaggregated attestations with `data.index == 1` are rejected

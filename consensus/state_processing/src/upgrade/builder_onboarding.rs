@@ -54,22 +54,38 @@ pub fn onboard<D: Clone, B, E, S: Onboarding<D, B, E>>(
     let mut i = 0;
     while i < deposits.len() {
         if let Some(deposit) = deposits.get(i) {
-            match state.is_validator(deposit) {
-                Err(e) => {
-                    error = Some(OnboardingError::State(e));
-                    break;
+            if !state.is_builder_credential(deposit) {
+                // Only builder-credential deposits can fund builders at the fork.
+                pending.push(deposit.clone());
+                match state.is_validator(deposit) {
+                    Err(e) => {
+                        error = Some(OnboardingError::State(e));
+                        break;
+                    }
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if state.is_valid_signature(deposit) {
+                            state.add_pending_validator(deposit);
+                        }
+                    }
                 }
-                Ok(true) => pending.push(deposit.clone()),
-                Ok(false) => match state.builder_index(deposit) {
+            } else {
+                match state.builder_index(deposit) {
                     None => {
-                        if !state.is_builder_credential(deposit) {
-                            pending.push(deposit.clone());
-                            if state.is_valid_signature(deposit) {
-                                state.add_pending_validator(deposit);
+                        if !state.is_valid_signature(deposit) {
+                            // Keep validator top-ups when no builder can receive them.
+                            match state.is_validator(deposit) {
+                                Err(e) => {
+                                    error = Some(OnboardingError::State(e));
+                                    break;
+                                }
+                                Ok(is_validator) => {
+                                    if is_validator || state.is_pending_validator(deposit) {
+                                        pending.push(deposit.clone());
+                                    }
+                                }
                             }
-                        } else if state.is_pending_validator(deposit) {
-                            pending.push(deposit.clone());
-                        } else if state.is_valid_signature(deposit) {
+                        } else {
                             match state.new_builder(deposit) {
                                 Err(e) => {
                                     error = Some(OnboardingError::State(e));
@@ -94,7 +110,7 @@ pub fn onboard<D: Clone, B, E, S: Onboarding<D, B, E>>(
                             }
                         }
                     },
-                },
+                }
             }
         }
         i = i.saturating_add(1);

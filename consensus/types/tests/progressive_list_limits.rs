@@ -1,5 +1,8 @@
 use ssz::{Decode, Encode};
-use ssz_types::{ProgressiveVariableList, typenum::Unsigned};
+use ssz_types::{
+    ProgressiveVariableList,
+    typenum::{U0, Unsigned},
+};
 use types::{test_utils::test_arbitrary_instance, *};
 
 fn round_trip<T: Encode + Decode>(value: &T) -> Result<T, ssz::DecodeError> {
@@ -41,7 +44,8 @@ fn check_limits<E: EthSpec>() {
         E::MaxAttesterSlashingsElectra
     );
     check!(block, body.attestations, E::MaxAttestationsElectra);
-    check!(block, body.deposits, E::MaxDeposits);
+    // Gloas removed legacy deposits, so the list only permits the empty list.
+    check!(block, body.deposits, U0);
     check!(block, body.voluntary_exits, E::MaxVoluntaryExits);
     check!(
         block,
@@ -57,7 +61,17 @@ fn check_limits<E: EthSpec>() {
         E::MaxBlobCommitmentsPerBlock
     );
 
-    let envelope = ExecutionPayloadEnvelope::<E>::empty();
+    let spec = ForkName::Izar.make_genesis_spec(E::default_spec());
+    let block = BeaconBlockIzar::<E>::empty(&spec);
+    check!(block, body.proposer_slashings, E::MaxProposerSlashings);
+    check!(
+        block,
+        body.attester_slashings,
+        E::MaxAttesterSlashingsElectra
+    );
+    check!(block, body.attestations, E::MaxAttestationsIzar);
+
+    let envelope = ExecutionPayloadEnvelopeGloas::<E>::empty();
     check!(envelope, payload.withdrawals, E::MaxWithdrawalsPerPayload);
     check!(
         envelope,
@@ -90,6 +104,16 @@ fn check_limits<E: EthSpec>() {
 
     let attestation: IndexedAttestationGloas<E> = test_arbitrary_instance();
     check!(attestation, attesting_indices, E::MaxValidatorsPerSlot);
+    let attestation: AttestationIzar<E> = test_arbitrary_instance();
+    let signatures = ProgressiveVariableList::new(vec![
+        test_arbitrary_instance();
+        E::AttestingSetLimitPerSlot::to_usize()
+    ])
+    .unwrap();
+    check_over_limit(&signatures, test_arbitrary_instance());
+    let mut attestation = attestation;
+    attestation.signature = std::sync::Arc::new(signatures);
+    assert!(round_trip(&attestation).is_ok());
     let column: DataColumnSidecarGloas<E> = test_arbitrary_instance();
     check!(column, column, E::MaxBlobCommitmentsPerBlock);
     check!(column, kzg_proofs, E::MaxBlobCommitmentsPerBlock);
@@ -108,48 +132,63 @@ fn progressive_list_limits() {
 #[test]
 fn progressive_block_body_errors_propagate() {
     type E = Spec;
-    for fork in [ForkName::Gloas, ForkName::Heze] {
+    for fork in [ForkName::Gloas, ForkName::Heze, ForkName::Izar] {
         let spec = fork.make_genesis_spec(E::default_spec());
         let mut block = BeaconBlock::<E>::empty(&spec);
         let mut body = block.body_mut();
-        body.set_deposits_from_iter(vec![
-            test_arbitrary_instance();
-            <E as EthSpec>::MaxDeposits::to_usize()
-        ])
-        .unwrap();
-        assert!(matches!(
-            body.deposits_push(test_arbitrary_instance()),
-            Err(BeaconStateError::SszTypesError(_))
-        ));
-        assert!(matches!(
-            body.set_deposits_from_iter(vec![
-                test_arbitrary_instance();
-                <E as EthSpec>::MaxDeposits::to_usize() + 1
-            ]),
-            Err(BeaconStateError::SszTypesError(_))
-        ));
+        if fork == ForkName::Gloas {
+            // The deposits list has a limit of zero in Gloas.
+            body.set_deposits_from_iter(vec![]).unwrap();
+            assert!(matches!(
+                body.deposits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::SszTypesError(_))
+            ));
+            assert!(matches!(
+                body.set_deposits_from_iter(vec![test_arbitrary_instance()]),
+                Err(BeaconStateError::SszTypesError(_))
+            ));
+        } else {
+            // EIP-8015 removes the deposits list from Heze onwards.
+            assert!(matches!(
+                body.deposits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+            assert!(matches!(
+                body.set_deposits_from_iter(vec![]),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+        }
 
+        let proposer_slashing: ProposerSlashing = if fork == ForkName::Izar {
+            test_arbitrary_instance::<ProposerSlashingIzar>().into()
+        } else {
+            test_arbitrary_instance::<ProposerSlashingBase>().into()
+        };
         for _ in 0..<E as EthSpec>::MaxProposerSlashings::to_usize() {
-            body.proposer_slashings_push(test_arbitrary_instance())
+            body.proposer_slashings_push(proposer_slashing.clone())
                 .unwrap();
         }
         assert!(matches!(
-            body.proposer_slashings_push(test_arbitrary_instance()),
+            body.proposer_slashings_push(proposer_slashing),
             Err(BeaconStateError::SszTypesError(_))
         ));
 
-        for _ in 0..<E as EthSpec>::MaxVoluntaryExits::to_usize() {
-            body.voluntary_exits_push(test_arbitrary_instance())
-                .unwrap();
+        if fork == ForkName::Izar {
+            assert!(matches!(
+                body.voluntary_exits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::IncorrectStateVariant)
+            ));
+        } else {
+            for _ in 0..<E as EthSpec>::MaxVoluntaryExits::to_usize() {
+                body.voluntary_exits_push(test_arbitrary_instance())
+                    .unwrap();
+            }
+            assert!(matches!(
+                body.voluntary_exits_push(test_arbitrary_instance()),
+                Err(BeaconStateError::SszTypesError(_))
+            ));
         }
-        assert!(matches!(
-            body.voluntary_exits_push(test_arbitrary_instance()),
-            Err(BeaconStateError::SszTypesError(_))
-        ));
-        assert_eq!(
-            block.body().deposits().len(),
-            <E as EthSpec>::MaxDeposits::to_usize()
-        );
+        assert!(block.body().deposits().is_empty());
     }
 }
 

@@ -104,8 +104,8 @@ use tracing::{Instrument, Span, debug, debug_span, error, info_span, instrument}
 use types::{
     BeaconBlockRef, BeaconState, BeaconStateError, BlobsList, ChainSpec, ColumnIndex,
     DataColumnSidecarList, Epoch, EthSpec, ExecutionBlockHash, FullPayload, Hash256,
-    InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader, Slot,
-    data::DataColumnSidecarError,
+    InconsistentFork, KzgProofs, RelativeEpoch, SignedBeaconBlock, SignedBeaconBlockHeader,
+    SignedBeaconBlockHeaderRef, Slot, data::DataColumnSidecarError,
 };
 
 /// Maximum block slot number. Block with slots bigger than this constant will NOT be processed.
@@ -325,6 +325,8 @@ pub enum BlockError {
         max_blobs_at_epoch: usize,
         block: usize,
     },
+    /// The block contains an attester slashing while EIP-8560 is active.
+    AttesterSlashingsDisabled,
     /// The bid's parent_block_root does not match the block's parent_root.
     ///
     /// ## Peer scoring
@@ -942,20 +944,12 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         }
 
         if let Ok(parent_execution_requests) = block.message().body().parent_execution_requests() {
+            // TODO(izar): reject a block with too many signatures (`has_valid_signature_counts`), or
+            // with an attestation that does not have one signature per set aggregation bit.
             verify_operation_list_lengths(block.message().body())
                 .map_err(BlockError::PerBlockProcessingError)?;
             verify_execution_request_list_lengths(parent_execution_requests)
                 .map_err(BlockError::PerBlockProcessingError)?;
-            let deposits_len = block.message().body().deposits().len();
-            if deposits_len > 0 {
-                return Err(BlockError::PerBlockProcessingError(
-                    BlockProcessingError::OperationListTooLong {
-                        kind: "deposits",
-                        length: deposits_len,
-                        max: 0,
-                    },
-                ));
-            }
         }
 
         // Do not gossip a block from a finalized slot.
@@ -989,11 +983,11 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let (parent_block, block) =
             verify_parent_block_and_envelope_are_known::<T>(&fork_choice_read_lock, block)?;
 
-        if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+        if let Ok(bid) = block.message().body().execution_payload_bid() {
             // [New in Gloas]: Verify bid.parent_block_root matches block.parent_root.
-            if bid.message().parent_block_root() != block.message().parent_root() {
+            if bid.parent_block_root != block.message().parent_root() {
                 return Err(BlockError::BidParentRootMismatch {
-                    bid_parent_root: bid.message().parent_block_root(),
+                    bid_parent_root: bid.parent_block_root,
                     block_parent_root: block.message().parent_root(),
                 });
             }
@@ -1007,10 +1001,10 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
                 && !block.is_parent_block_full(parent_full_payload_hash)
                 && let PayloadBlockHash::Hash(parent_latest_block_hash) =
                     parent_block.head_payload_block_hash(proto_array::PayloadStatus::Empty)
-                && bid.message().parent_block_hash() != parent_latest_block_hash
+                && bid.parent_block_hash != parent_latest_block_hash
             {
                 return Err(BlockError::EmptyParentPayloadHashMismatch {
-                    bid_parent_block_hash: bid.message().parent_block_hash(),
+                    bid_parent_block_hash: bid.parent_block_hash,
                     parent_latest_block_hash,
                 });
             }
@@ -1071,17 +1065,17 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
         let fork = proposer.fork;
 
         let signature_is_valid = {
-            let pubkey_cache = get_validator_pubkey_cache(chain)?;
-            let pubkey = pubkey_cache
+            let pubkeys = chain.head_pubkeys();
+            let pubkey = pubkeys
                 .get(block.message().proposer_index() as usize)
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             block.verify_signature(
                 Some(block_root),
-                pubkey,
+                pubkey.as_ref(),
                 &fork,
                 chain.genesis_validators_root,
                 &chain.spec,
-            )
+            )?
         };
 
         if !signature_is_valid {
@@ -1095,25 +1089,24 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             .write()
             .observe_slashable(block.slot(), block.message().proposer_index(), block_root)
             .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+
+        // Keep the signed proposal as slashing evidence even if EIP-8560 rejects it for gossip.
+        check_block_attester_slashings(block.message(), chain)?;
+
         // Now the signature is valid, store the proposal so we don't accept another from this
         // validator and slot.
         //
         // It's important to double-check that the proposer still hasn't been observed so we don't
         // have a race-condition when verifying two blocks simultaneously.
-        match chain
+        let seen_block = chain
             .observed_block_producers
             .write()
             .observe_proposal(block_root, block.message())
-            .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?
-        {
-            SeenBlock::Slashable => {
-                return Err(BlockError::Slashable);
-            }
-            SeenBlock::Duplicate => {
-                return Err(BlockError::DuplicateImportStatusUnknown(block_root));
-            }
-            SeenBlock::UniqueNonSlashable => {}
-        };
+            .map_err(|e| BlockError::BeaconChainError(Box::new(e.into())))?;
+
+        if matches!(seen_block, SeenBlock::Slashable) {
+            return Err(BlockError::Slashable);
+        }
 
         if block.message().proposer_index() != expected_proposer as u64 {
             return Err(BlockError::IncorrectBlockProposer {
@@ -1130,6 +1123,13 @@ impl<T: BeaconChainTypes> GossipVerifiedBlock<T> {
             .gloas_enabled()
         {
             validate_execution_payload_for_gossip(&parent_block, block.message(), chain)?;
+        }
+
+        // The proposal is stored before the two checks above, so a block that failed them is seen
+        // as a duplicate when it is received again. Report it as known only after it has passed
+        // them, so that it fails with the same error as the first time.
+        if matches!(seen_block, SeenBlock::Duplicate) {
+            return Err(BlockError::DuplicateImportStatusUnknown(block_root));
         }
 
         // Beacon API block_gossip events
@@ -1239,15 +1239,15 @@ impl<T: BeaconChainTypes> SignatureVerifiedBlock<T> {
         } else {
             // Re-verify the proposer signature in isolation to attribute fault
             let pubkey = pubkey_cache
-                .get(block.message().proposer_index() as usize)
+                .get_for_state(&state, block.message().proposer_index() as usize)
                 .ok_or_else(|| BlockError::UnknownValidator(block.message().proposer_index()))?;
             if block.as_block().verify_signature(
                 Some(block_root),
-                pubkey,
+                pubkey.as_ref(),
                 &state.fork(),
                 chain.genesis_validators_root,
                 &chain.spec,
-            ) {
+            )? {
                 // Proposer signature is valid, the invalid signature must be in the body
                 Err(BlockError::InvalidSignature(
                     InvalidSignature::BlockBodySignatures,
@@ -1923,6 +1923,20 @@ pub fn check_block_is_finalized_checkpoint_or_descendant<
     }
 }
 
+fn check_block_attester_slashings<T: BeaconChainTypes>(
+    block: BeaconBlockRef<'_, T::EthSpec>,
+    chain: &BeaconChain<T>,
+) -> Result<(), BlockError> {
+    if block.body().attester_slashings_len() != 0
+        && chain
+            .config
+            .attester_slashings_disabled(block.epoch(), &chain.spec)
+    {
+        return Err(BlockError::AttesterSlashingsDisabled);
+    }
+    Ok(())
+}
+
 /// Performs simple, cheap checks to ensure that the block is relevant to be imported.
 ///
 /// `Ok(block_root)` is returned if the block passes these checks and should progress with
@@ -1971,6 +1985,7 @@ pub fn check_block_relevancy<T: BeaconChainTypes>(
         return Err(BlockError::DuplicateFullyImported(block_root));
     }
 
+    check_block_attester_slashings(block, chain)?;
     Ok(block_root)
 }
 
@@ -1993,7 +2008,7 @@ pub fn get_block_root<E: EthSpec>(block: &SignedBeaconBlock<E>) -> Hash256 {
 pub fn get_block_header_root(block_header: &SignedBeaconBlockHeader) -> Hash256 {
     let block_root_timer = metrics::start_timer(&metrics::BLOCK_HEADER_PROCESSING_BLOCK_ROOT);
 
-    let block_root = block_header.message.canonical_root();
+    let block_root = block_header.message().canonical_root();
 
     metrics::stop_timer(block_root_timer);
 
@@ -2251,19 +2266,15 @@ fn get_signature_verifier<'a, T: BeaconChainTypes>(
     impl Fn(usize) -> Option<Cow<'a, PublicKey>> + Clone,
     impl Fn(&'a PublicKeyBytes) -> Option<Cow<'a, PublicKey>>,
 > {
-    // The pubkey cache can lag behind `state`: validators may be added to the registry by epoch
-    // processing before any block from that epoch has been imported. Keys for validators beyond the
-    // end of the cache are read from `state`, and validators that are not in `state` are rejected.
+    // The pubkey cache only holds finalized validators, so it can lag behind `state`. Keys for
+    // validators beyond the end of the cache are read from `state`, and validators that are not in
+    // `state` are rejected.
     let get_pubkey =
         move |validator_index| validator_pubkey_cache.get_for_state(state, validator_index);
 
-    let decompressor = move |pk_bytes: &'a PublicKeyBytes| {
-        // Use the cached key if `pk_bytes` belongs to a cached validator, otherwise decompress it.
-        validator_pubkey_cache
-            .get_pubkey_from_pubkey_bytes(pk_bytes)
-            .map(Cow::Borrowed)
-            .or_else(|| pk_bytes.decompress().ok().map(Cow::Owned))
-    };
+    // Use the cached key if `pk_bytes` belongs to a cached validator, otherwise decompress it.
+    let decompressor =
+        move |pk_bytes: &'a PublicKeyBytes| validator_pubkey_cache.get_or_decompress(pk_bytes);
 
     BlockSignatureVerifier::new(state, get_pubkey, decompressor, spec)
 }
@@ -2271,24 +2282,27 @@ fn get_signature_verifier<'a, T: BeaconChainTypes>(
 /// Verify that `header` was signed with a valid signature from its proposer.
 ///
 /// Return `Ok(())` if the signature is valid, and an `Err` otherwise.
-pub fn verify_header_signature<T: BeaconChainTypes, Err: BlockBlobError>(
+pub fn verify_header_signature<'a, T: BeaconChainTypes, Err: BlockBlobError>(
     chain: &BeaconChain<T>,
-    header: &SignedBeaconBlockHeader,
+    header: impl Into<SignedBeaconBlockHeaderRef<'a>>,
 ) -> Result<(), Err> {
-    let proposer_pubkey = get_validator_pubkey_cache(chain)?
-        .get(header.message.proposer_index as usize)
-        .cloned()
-        .ok_or(Err::unknown_validator_error(header.message.proposer_index))?;
+    let header = header.into();
+    let pubkeys = chain.head_pubkeys();
+    let proposer_pubkey = pubkeys
+        .get(header.message().proposer_index as usize)
+        .ok_or(Err::unknown_validator_error(
+            header.message().proposer_index,
+        ))?;
     let fork = chain
         .spec
-        .fork_at_epoch(header.message.slot.epoch(T::EthSpec::slots_per_epoch()));
+        .fork_at_epoch(header.message().slot.epoch(T::EthSpec::slots_per_epoch()));
 
     if header.verify_signature::<T::EthSpec>(
-        &proposer_pubkey,
+        proposer_pubkey.as_ref(),
         &fork,
         chain.genesis_validators_root,
         &chain.spec,
-    ) {
+    )? {
         Ok(())
     } else {
         Err(Err::proposer_signature_invalid())

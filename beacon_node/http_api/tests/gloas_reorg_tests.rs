@@ -36,7 +36,7 @@ type E = Spec;
 // Must be at least PTC size to simplify PTC reasoning (unique PTC members per slot).
 const ATTESTERS_PER_SLOT: usize = 20;
 
-/// Slot duration for Gnosis and Chiado, where the re-org cutoff is 833ms.
+/// Slot duration for Gnosis and Chiado, where the re-org cutoff is 834ms.
 const SHORT_SLOT_DURATION_MS: u64 = 5000;
 
 /// Data structure for tracking fork choice updates received by the mock execution layer.
@@ -410,7 +410,7 @@ pub async fn proposer_boost_re_org_short_slots_before_cutoff() {
 pub async fn proposer_boost_re_org_short_slots_on_cutoff() {
     proposer_boost_re_org_test(ReOrgTest {
         slot_duration_ms: Some(SHORT_SLOT_DURATION_MS),
-        proposal_delay: Some(Duration::from_millis(833)),
+        proposal_delay: Some(Duration::from_millis(834)),
         should_re_org: false,
         ..Default::default()
     })
@@ -817,20 +817,14 @@ pub async fn proposer_boost_re_org_test(
     // Post-Gloas the execution payload is decoupled from the beacon block: the payload hash
     // lives in the execution payload bid, and the payload timestamp is derived from the slot.
     let exec_block_hash = |block: BeaconBlockRef<E>| -> ExecutionBlockHash {
-        block
-            .body()
-            .signed_execution_payload_bid()
-            .unwrap()
-            .message()
-            .block_hash()
+        block.body().execution_payload_bid().unwrap().block_hash
     };
     let exec_parent_hash = |block: BeaconBlockRef<E>| -> ExecutionBlockHash {
         block
             .body()
-            .signed_execution_payload_bid()
+            .execution_payload_bid()
             .unwrap()
-            .message()
-            .parent_block_hash()
+            .parent_block_hash
     };
 
     let block_a_exec_hash = exec_block_hash(block_a.0.message());

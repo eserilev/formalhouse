@@ -84,7 +84,7 @@ impl<'a, E: EthSpec> AttMaxCover<'a, E> {
         let parent_slot = state
             .latest_execution_payload_bid()
             .ok()
-            .map(|bid| bid.slot());
+            .map(|bid| bid.slot);
 
         let att_participation_flags = get_attestation_participation_flag_indices(
             state,
@@ -196,7 +196,9 @@ pub fn earliest_attestation_validators<E: EthSpec>(
     let mut new_validators = match attestation.indexed {
         CompactIndexedAttestation::Base(indexed_att) => indexed_att.aggregation_bits.clone(),
         // This code path is obsolete post altair fork, so we just return an empty bitlist here.
-        CompactIndexedAttestation::Electra(_) | CompactIndexedAttestation::Gloas(_) => {
+        CompactIndexedAttestation::Electra(_)
+        | CompactIndexedAttestation::Gloas(_)
+        | CompactIndexedAttestation::Izar(_) => {
             return BitList::with_capacity(0).unwrap();
         }
     };

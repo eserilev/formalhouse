@@ -60,6 +60,7 @@ type_name_generic!(BeaconBlockBodyElectra, "BeaconBlockBody");
 type_name_generic!(BeaconBlockBodyFulu, "BeaconBlockBody");
 type_name_generic!(BeaconBlockBodyGloas, "BeaconBlockBody");
 type_name_generic!(BeaconBlockBodyHeze, "BeaconBlockBody");
+type_name_generic!(BeaconBlockBodyIzar, "BeaconBlockBody");
 type_name!(BeaconBlockHeader);
 type_name_generic!(BeaconState);
 type_name!(BlobIdentifier);
@@ -81,6 +82,13 @@ type_name!(BuilderDepositRequest);
 type_name!(BuilderExitRequest);
 type_name!(BuilderPendingPayment);
 type_name!(BuilderPendingWithdrawal);
+type_name!(BuilderPqRegistration, "BuilderPQRegistration");
+type_name!(BuilderPqRegistrationRequest, "BuilderPQRegistrationRequest");
+type_name!(ValidatorPqRegistration, "ValidatorPQRegistration");
+type_name!(
+    ValidatorPqRegistrationRequest,
+    "ValidatorPQRegistrationRequest"
+);
 type_name!(WithdrawalRequest);
 type_name_generic!(ExecutionPayload);
 type_name_generic!(ExecutionPayloadBellatrix, "ExecutionPayload");
@@ -90,6 +98,7 @@ type_name_generic!(ExecutionPayloadElectra, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadFulu, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadGloas, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadHeze, "ExecutionPayload");
+type_name_generic!(ExecutionPayloadIzar, "ExecutionPayload");
 type_name_generic!(FullPayload, "ExecutionPayload");
 type_name_generic!(ExecutionPayloadHeader);
 type_name_generic!(ExecutionPayloadHeaderBellatrix, "ExecutionPayloadHeader");
@@ -98,15 +107,28 @@ type_name_generic!(ExecutionPayloadHeaderDeneb, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadHeaderElectra, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadHeaderFulu, "ExecutionPayloadHeader");
 type_name_generic!(ExecutionPayloadBid);
-type_name_generic!(ExecutionPayloadBidGloas, "ExecutionPayloadBid");
-type_name_generic!(ExecutionPayloadBidHeze, "ExecutionPayloadBid");
-type_name_generic!(SignedExecutionPayloadBid);
 type_name_generic!(SignedExecutionPayloadBidGloas, "SignedExecutionPayloadBid");
-type_name_generic!(SignedExecutionPayloadBidHeze, "SignedExecutionPayloadBid");
 type_name_generic!(ExecutionRequestsElectra, "ExecutionRequests");
 type_name_generic!(ExecutionRequestsGloas, "ExecutionRequests");
+type_name_generic!(ExecutionRequestsHeze, "ExecutionRequests");
+type_name_generic!(ExecutionRequestsIzar, "ExecutionRequests");
 type_name_generic!(ExecutionPayloadEnvelope);
+type_name_generic!(ExecutionPayloadEnvelopeGloas, "ExecutionPayloadEnvelope");
+type_name_generic!(ExecutionPayloadEnvelopeHeze, "ExecutionPayloadEnvelope");
+type_name_generic!(ExecutionPayloadEnvelopeIzar, "ExecutionPayloadEnvelope");
 type_name_generic!(SignedExecutionPayloadEnvelope);
+type_name_generic!(
+    SignedExecutionPayloadEnvelopeGloas,
+    "SignedExecutionPayloadEnvelope"
+);
+type_name_generic!(
+    SignedExecutionPayloadEnvelopeHeze,
+    "SignedExecutionPayloadEnvelope"
+);
+type_name_generic!(
+    SignedExecutionPayloadEnvelopeIzar,
+    "SignedExecutionPayloadEnvelope"
+);
 type_name_generic!(BlindedPayload, "ExecutionPayloadHeader");
 type_name!(Fork);
 type_name!(ForkData);
@@ -182,7 +204,7 @@ type_name!(PayloadAttestationMessage);
 type_name!(PendingConsolidation);
 type_name!(PendingPartialWithdrawal);
 type_name!(PendingDeposit);
-type_name!(ProposerSlashing);
+type_name!(ProposerSlashingBase, "ProposerSlashing");
 type_name!(ProposerPreferences);
 type_name!(SignedProposerPreferences);
 type_name_generic!(SignedAggregateAndProof);
@@ -190,7 +212,7 @@ type_name_generic!(SignedAggregateAndProofBase, "SignedAggregateAndProof");
 type_name_generic!(SignedAggregateAndProofElectra, "SignedAggregateAndProof");
 type_name_generic!(SignedAggregateAndProofGloas, "SignedAggregateAndProof");
 type_name_generic!(SignedBeaconBlock);
-type_name!(SignedBeaconBlockHeader);
+type_name!(SignedBeaconBlockHeaderBase, "SignedBeaconBlockHeader");
 type_name_generic!(SignedContributionAndProof);
 type_name!(SignedVoluntaryExit);
 type_name!(SigningData);

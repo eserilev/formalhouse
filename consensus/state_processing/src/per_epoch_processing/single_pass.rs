@@ -1008,6 +1008,18 @@ impl<E: EthSpec> deposit_writes::DepositWrites<PendingDeposit, Error> for StateD
         is_valid_deposit_signature(&deposit_data, self.spec).is_ok()
     }
 
+    fn is_skipped_bls_deposit(&self, deposit: &PendingDeposit) -> bool {
+        self.state.fork_name_unchecked().heze_enabled()
+            && deposit
+                .withdrawal_credentials
+                .as_slice()
+                .first()
+                .is_some_and(|byte| *byte == self.spec.bls_withdrawal_prefix_byte)
+            && self.spec.heze_fork_epoch.is_some_and(|heze_fork_epoch| {
+                deposit.slot.epoch(E::slots_per_epoch()) >= heze_fork_epoch
+            })
+    }
+
     fn add_validator(&mut self, deposit: &PendingDeposit) -> Result<usize, Error> {
         Ok(self.state.add_validator_to_registry(
             deposit.pubkey,
@@ -1349,7 +1361,7 @@ impl PendingDepositsContext {
             // Support for the former Eth1 bridge deposit mechanism was removed in Fulu.
             let eth1_bridge_blocked = !fulu_enabled
                 && deposit.slot > spec.genesis_slot
-                && state.eth1_deposit_index() < state.deposit_requests_start_index()?;
+                && state.eth1_deposit_index()? < state.deposit_requests_start_index()?;
             let opt_validator_index = state.pubkey_cache().get(&deposit.pubkey);
             let view = if let Some(validator_index) = opt_validator_index {
                 let validator = state.get_validator(validator_index)?;

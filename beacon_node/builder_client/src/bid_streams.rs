@@ -96,7 +96,16 @@ const HEADER_REQUEST_AUTH: &str = "x-request-auth";
 fn bid_stream_fork_byte(fork_name: ForkName) -> Option<u8> {
     match fork_name {
         ForkName::Gloas => Some(0x07),
-        _ => None,
+        ForkName::Heze => Some(0x08),
+        // Izar has no assigned byte yet, so its bids are requested over HTTP.
+        ForkName::Izar => None,
+        ForkName::Base
+        | ForkName::Altair
+        | ForkName::Bellatrix
+        | ForkName::Capella
+        | ForkName::Deneb
+        | ForkName::Electra
+        | ForkName::Fulu => None,
     }
 }
 
@@ -814,9 +823,9 @@ impl<S: SlotClock> StreamTask<S> {
         let bid_ssz = message.slice(2..);
         let bid =
             decode_bid_message::<E>(&bid_ssz, self.ctx.fork_name).map_err(|_| "decode_failed")?;
-        if bid.slot() != self.ctx.slot
-            || bid.parent_block_hash() != self.ctx.executed_ancestor_hash
-            || bid.parent_block_root() != self.ctx.parent_root
+        if bid.slot != self.ctx.slot
+            || bid.parent_block_hash != self.ctx.executed_ancestor_hash
+            || bid.parent_block_root != self.ctx.parent_root
         {
             return Err("context_mismatch");
         }

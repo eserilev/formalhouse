@@ -40,6 +40,10 @@ pub trait DepositWrites<D, E> {
     /// Checks the deposit signature (proof of possession).
     fn is_valid_signature(&self, deposit: &D) -> bool;
 
+    /// Whether `deposit` must not create a new validator: from Heze, a deposit made after the
+    /// fork with BLS withdrawal credentials (EIP-8365).
+    fn is_skipped_bls_deposit(&self, deposit: &D) -> bool;
+
     /// Adds a new validator for `deposit` and returns its index.
     fn add_validator(&mut self, deposit: &D) -> Result<usize, E>;
 
@@ -77,7 +81,10 @@ pub fn apply_new_validator_deposits<D, E, S: DepositWrites<D, E>>(
                 }
             }
             None => {
-                if state.is_valid_signature(deposit) {
+                if state.is_skipped_bls_deposit(deposit) {
+                    // [New in Heze:EIP8365] Do not create validators with BLS withdrawal
+                    // credentials.
+                } else if state.is_valid_signature(deposit) {
                     match state.add_validator(deposit) {
                         Ok(index) => added.push(index),
                         Err(e) => return Err(DepositWritesError::State(e)),

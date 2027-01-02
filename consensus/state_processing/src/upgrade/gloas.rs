@@ -5,7 +5,7 @@ use crate::upgrade::builder_onboarding;
 use bls::PublicKeyBytes;
 use milhouse::{ProgressiveList, Vector};
 use safe_arith::SafeArith;
-use ssz_types::{BitVector, FixedVector};
+use ssz_types::{BitVector, FixedVector, ProgressiveVariableList};
 use std::{
     collections::{HashMap, HashSet},
     mem,
@@ -16,8 +16,8 @@ use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{
     Address, BeaconState, BeaconStateError as Error, BeaconStateGloas, Builder,
-    BuilderPendingPayment, ChainSpec, Domain, EthSpec, ExecutionPayloadBidGloas,
-    ExecutionRequestsGloas, Fork, PendingDeposit, ProgressiveKzgCommitments,
+    BuilderPendingPayment, ChainSpec, Domain, EthSpec, ExecutionPayloadBid, ExecutionRequestsGloas,
+    Fork, PendingDeposit, ProgressiveKzgCommitments,
     consts::gloas::{BUILDER_INDEX_SELF_BUILD, PAYLOAD_BUILDER_VERSION},
     is_builder_withdrawal_credential,
 };
@@ -124,7 +124,7 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         current_sync_committee: pre.current_sync_committee.clone(),
         next_sync_committee: pre.next_sync_committee.clone(),
         // Execution Bid
-        latest_execution_payload_bid: ExecutionPayloadBidGloas {
+        latest_execution_payload_bid: ExecutionPayloadBid {
             parent_block_hash: pre.latest_execution_payload_header.parent_hash,
             parent_block_root: pre.latest_block_header.parent_root,
             block_hash: pre.latest_execution_payload_header.block_hash,
@@ -169,7 +169,7 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         builder_pending_payments: Vector::from_elem(BuilderPendingPayment::default())?,
         builder_pending_withdrawals: ProgressiveList::default(), // Empty list initially,
         latest_block_hash: pre.latest_execution_payload_header.block_hash,
-        payload_expected_withdrawals: ProgressiveList::default(),
+        payload_expected_withdrawals: ProgressiveVariableList::default(),
         ptc_window: Vector::from_elem(FixedVector::from_elem(0))?, // placeholder, will be initialized below
         // Caches
         total_active_balance: pre.total_active_balance,
@@ -181,6 +181,13 @@ pub fn upgrade_state_to_gloas<E: EthSpec>(
         epoch_cache: mem::take(&mut pre.epoch_cache),
     });
     // [New in Gloas:EIP7732]
+    let fork_slot_index = post
+        .slot()
+        .as_usize()
+        .safe_rem(E::slots_per_historical_root())?;
+    post.execution_payload_availability_mut()?
+        .set(fork_slot_index, false)
+        .map_err(|_| Error::InvalidBitfield)?;
     onboard_builders_from_pending_deposits(&mut post, context.cache(), spec)?;
     initialize_ptc_window(&mut post, spec)?;
 
@@ -247,8 +254,8 @@ struct StateOnboarding<'a, E: EthSpec> {
     state: &'a mut BeaconState<E>,
     builder_onboarding_cache: Option<&'a OnboardBuildersCache>,
     spec: &'a ChainSpec,
-    /// A valid deposit for a new validator permanently prevents the same pubkey from being
-    /// onboarded as a builder later in the walk.
+    /// Pubkeys of new validators with a valid pending deposit. With the existing validators, these
+    /// keep an invalid builder deposit in the queue as a top-up.
     valid_pending_validator_pubkeys: HashSet<PublicKeyBytes>,
     builder_pubkey_to_index: HashMap<PublicKeyBytes, u64>,
 }
@@ -309,9 +316,9 @@ impl<E: EthSpec> builder_onboarding::Onboarding<PendingDeposit, Builder, Error>
 ///
 /// - Signature verification results are looked up in the `builder_onboarding_cache` (populated
 ///   ahead of the fork), falling back to inline verification on cache miss.
-/// - Instead of calling the spec's `is_pending_validator` for every builder-credential deposit,
+/// - Instead of calling the spec's `is_pending_validator` for every invalid builder deposit,
 ///   valid pending-validator pubkeys are collected while walking the queue. This makes each
-///   builder deposit's pending-validator check a constant-time set lookup.
+///   pending-validator check a constant-time set lookup.
 /// - The builder registry is accumulated in a local `Vec` and written to the state once at the
 ///   end. This is a deviation from the spec, which calls `add_builder_to_registry` per deposit:
 ///   scanning the registry for a reusable index on every insertion (quadratic overall) and
@@ -461,8 +468,8 @@ mod tests {
             slot: Slot::new(0),
         };
 
-        // A valid deposit for a new *validator* whose pubkey also appears in a later
-        // builder-credential deposit: the builder deposit must stay queued.
+        // A valid deposit for a new *validator* whose pubkey also appears in a later invalid
+        // builder deposit: the builder deposit stays queued as a validator top-up.
         let shadowing_validator_deposit = make_deposit(
             &new_keys[0],
             eth1_credentials(),
@@ -474,7 +481,7 @@ mod tests {
             &new_keys[0],
             builder_credentials(&spec),
             256_000_000_000,
-            true,
+            false,
             &spec,
         );
 
@@ -513,8 +520,8 @@ mod tests {
         );
 
         // Two new-validator deposits for one pubkey, the first with an invalid signature and
-        // the second valid, followed by a builder deposit for the same pubkey. The builder
-        // deposit must stay queued: the *second* validator deposit makes the pubkey pending.
+        // the second valid, followed by an invalid builder deposit for the same pubkey. The
+        // builder deposit stays queued: the *second* validator deposit makes the pubkey pending.
         let retried_invalid_validator_deposit = make_deposit(
             &new_keys[4],
             eth1_credentials(),
@@ -533,7 +540,7 @@ mod tests {
             &new_keys[4],
             builder_credentials(&spec),
             256_000_000_000,
-            true,
+            false,
             &spec,
         );
 

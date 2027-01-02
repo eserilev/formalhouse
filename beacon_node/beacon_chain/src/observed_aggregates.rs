@@ -13,7 +13,8 @@ use types::consts::altair::{
     SYNC_COMMITTEE_SUBNET_COUNT, TARGET_AGGREGATORS_PER_SYNC_SUBCOMMITTEE,
 };
 use types::{
-    Attestation, AttestationData, AttestationRef, EthSpec, Hash256, Slot, SyncCommitteeContribution,
+    Attestation, AttestationData, AttestationGloas, AttestationIzar, AttestationRef, EthSpec,
+    Hash256, Slot, SyncCommitteeContribution,
 };
 
 pub type ObservedSyncContributions<E> = ObservedAggregates<
@@ -99,7 +100,8 @@ pub trait SubsetItem {
     /// The item that is stored for later comparison with new incoming aggregate items.
     type Item;
 
-    /// Returns `true` if `self` is a non-strict subset of `other` and `false` otherwise.
+    /// Returns `true` if `self` is a non-strict subset of `other` and `false` otherwise. Items of
+    /// different lengths are never subsets of each other.
     fn is_subset(&self, other: &Self::Item) -> bool;
 
     /// Returns `true` if `self` is a non-strict superset of `other` and `false` otherwise.
@@ -117,7 +119,7 @@ pub trait SubsetItem {
 /// Convert a progressive aggregation bitfield (Gloas, EIP-7916) to a bounded `BitList` for subset
 /// comparison. Valid Gloas attestations have at most `MaxValidatorsPerSlot` aggregation bits.
 fn progressive_bits_to_bitlist<E: EthSpec>(
-    bits: &ProgressiveBitList,
+    bits: &ProgressiveBitList<E::MaxValidatorsPerSlot>,
 ) -> Result<BitList<E::MaxValidatorsPerSlot>, ssz::BitfieldError> {
     BitList::from_bytes(bits.clone().into_bytes())
 }
@@ -132,12 +134,18 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 }
                 false
             }
-            Self::Electra(att) => att.aggregation_bits.is_subset(other),
-            Self::Gloas(att) => {
-                if let Ok(aggregation_bits) =
-                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
-                {
-                    return aggregation_bits.is_subset(other);
+            Self::Electra(att) => {
+                att.aggregation_bits.len() == other.len() && att.aggregation_bits.is_subset(other)
+            }
+            Self::Gloas(AttestationGloas {
+                aggregation_bits, ..
+            })
+            | Self::Izar(AttestationIzar {
+                aggregation_bits, ..
+            }) => {
+                if let Ok(aggregation_bits) = progressive_bits_to_bitlist::<E>(aggregation_bits) {
+                    return aggregation_bits.len() == other.len()
+                        && aggregation_bits.is_subset(other);
                 }
                 false
             }
@@ -152,12 +160,18 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 }
                 false
             }
-            Self::Electra(att) => other.is_subset(&att.aggregation_bits),
-            Self::Gloas(att) => {
-                if let Ok(aggregation_bits) =
-                    progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
-                {
-                    return other.is_subset(&aggregation_bits);
+            Self::Electra(att) => {
+                att.aggregation_bits.len() == other.len() && other.is_subset(&att.aggregation_bits)
+            }
+            Self::Gloas(AttestationGloas {
+                aggregation_bits, ..
+            })
+            | Self::Izar(AttestationIzar {
+                aggregation_bits, ..
+            }) => {
+                if let Ok(aggregation_bits) = progressive_bits_to_bitlist::<E>(aggregation_bits) {
+                    return aggregation_bits.len() == other.len()
+                        && other.is_subset(&aggregation_bits);
                 }
                 false
             }
@@ -171,8 +185,14 @@ impl<E: EthSpec> SubsetItem for AttestationRef<'_, E> {
                 .extend_aggregation_bits()
                 .map_err(|_| Error::GetItemError),
             Self::Electra(att) => Ok(att.aggregation_bits.clone()),
-            Self::Gloas(att) => progressive_bits_to_bitlist::<E>(&att.aggregation_bits)
-                .map_err(|_| Error::GetItemError),
+            Self::Gloas(AttestationGloas {
+                aggregation_bits, ..
+            })
+            | Self::Izar(AttestationIzar {
+                aggregation_bits, ..
+            }) => {
+                progressive_bits_to_bitlist::<E>(aggregation_bits).map_err(|_| Error::GetItemError)
+            }
         }
     }
 

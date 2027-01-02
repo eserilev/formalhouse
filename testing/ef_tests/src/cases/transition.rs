@@ -87,6 +87,17 @@ impl<E: EthSpec> LoadCase for TransitionTest<E> {
                 spec.gloas_fork_epoch = Some(Epoch::new(0));
                 spec.heze_fork_epoch = Some(metadata.fork_epoch);
             }
+            ForkName::Izar => {
+                spec.altair_fork_epoch = Some(Epoch::new(0));
+                spec.bellatrix_fork_epoch = Some(Epoch::new(0));
+                spec.capella_fork_epoch = Some(Epoch::new(0));
+                spec.deneb_fork_epoch = Some(Epoch::new(0));
+                spec.electra_fork_epoch = Some(Epoch::new(0));
+                spec.fulu_fork_epoch = Some(Epoch::new(0));
+                spec.gloas_fork_epoch = Some(Epoch::new(0));
+                spec.heze_fork_epoch = Some(Epoch::new(0));
+                spec.izar_fork_epoch = Some(metadata.fork_epoch);
+            }
         }
 
         // Load blocks
@@ -130,6 +141,7 @@ impl<E: EthSpec> Case for TransitionTest<E> {
         let mut state = self.pre.clone();
         let mut expected = self.post.clone();
         let spec = &self.spec;
+        state.build_caches(spec).unwrap();
         let mut processed_blocks = 0;
 
         let mut result: Result<_, String> = self

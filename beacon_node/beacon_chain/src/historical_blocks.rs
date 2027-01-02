@@ -141,9 +141,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 child_block
                     .message()
                     .body()
-                    .signed_execution_payload_bid()
+                    .execution_payload_bid()
                     .ok()
-                    .map(|bid| bid.message().parent_block_hash())
+                    .map(|bid| bid.parent_block_hash)
             });
 
         let mut blob_batch = Vec::<KeyValueStoreOp>::new();
@@ -230,9 +230,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             let payload_revealed: Option<bool> = block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .ok()
-                .map(|bid| bid.message().block_hash())
+                .map(|bid| bid.block_hash)
                 .and_then(|bid_hash| {
                     child_bid_parent_hash.map(|child_parent_hash| bid_hash == child_parent_hash)
                 });
@@ -264,7 +264,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                             }
                         })?;
                     }
-                    if envelope.envelope().message.builder_index == BUILDER_INDEX_SELF_BUILD {
+                    if envelope.envelope().builder_index() == BUILDER_INDEX_SELF_BUILD {
                         envelopes_to_verify.push((
                             block_root,
                             envelope.envelope().clone(),
@@ -324,9 +324,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             child_bid_parent_hash = block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
+                .execution_payload_bid()
                 .ok()
-                .map(|bid| bid.message().parent_block_hash());
+                .map(|bid| bid.parent_block_hash);
             signed_blocks.push(block);
 
             // If we've reached genesis, add the genesis block root to the batch for all slots
@@ -372,12 +372,10 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
                 },
             )?;
             let fork = self.spec.fork_at_epoch(*epoch);
-            if !signed_envelope.verify_signature(
-                pubkey,
-                &fork,
-                self.genesis_validators_root,
-                &self.spec,
-            ) {
+            if !signed_envelope
+                .verify_signature(pubkey, &fork, self.genesis_validators_root, &self.spec)
+                .map_err(StoreError::from)?
+            {
                 return Err(HistoricalBlockError::InvalidEnvelope {
                     block_root: *envelope_block_root,
                     reason: "invalid self-build envelope signature".to_string(),
@@ -470,7 +468,7 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
             oldest_block_parent: expected_block_root,
             ..anchor_info
         };
-        let backfill_complete = new_anchor.block_backfill_complete(self.genesis_backfill_slot);
+        let backfilled_to_genesis = new_anchor.block_backfill_complete(Slot::new(0));
         anchor_and_blob_batch.push(
             self.store
                 .compare_and_set_anchor_info(anchor_info, new_anchor)?,
@@ -479,10 +477,9 @@ impl<T: BeaconChainTypes> BeaconChain<T> {
         // Flush metadata to disk (cf. `put_sync` for the freezer split).
         self.store.hot_db.sync()?;
 
-        // If backfill has completed and the chain is configured to reconstruct historic states,
+        // If backfill has reached genesis and the chain is configured to reconstruct historic states,
         // send a message to the background migrator instructing it to begin reconstruction.
-        // This can only happen if we have backfilled all the way to genesis.
-        if backfill_complete && self.genesis_backfill_slot == Slot::new(0) && self.config.archive {
+        if backfilled_to_genesis && self.config.archive {
             self.store_migrator.process_reconstruction();
         }
 

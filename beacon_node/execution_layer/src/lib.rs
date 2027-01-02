@@ -49,8 +49,8 @@ use types::builder::BuilderBid;
 use types::execution::BlockProductionVersion;
 use types::kzg_ext::{KzgCommitments, ProgressiveKzgCommitments};
 use types::{
-    AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra,
-    ExecutionRequestsGloas, KzgProofs, ProgressiveTransactions, SignedBlindedBeaconBlock,
+    AbstractExecPayload, BlobsList, ExecutionRequests, ExecutionRequestsElectra, KzgProofs,
+    SignedBlindedBeaconBlock,
 };
 use types::{
     BeaconStateError, BlindedPayload, ChainSpec, ColumnIndex, Epoch, ExecutionPayloadGloas,
@@ -157,7 +157,6 @@ pub enum Error {
     PayloadBodiesByHashV2NotSupported,
     PayloadBodiesByHashNotSupported,
     GetBlobsNotSupported,
-    GetInclusionListNotSupported,
     InvalidJWTSecret(String),
     InvalidForkForPayload,
     InvalidPayloadBody(String),
@@ -209,7 +208,7 @@ pub struct BlockProposalContentsGloas<E: EthSpec> {
     pub payload_value: Uint256,
     pub blob_kzg_commitments: ProgressiveKzgCommitments<E>,
     pub blobs_and_proofs: (BlobsList<E>, KzgProofs<E>),
-    pub execution_requests: ExecutionRequestsGloas<E>,
+    pub execution_requests: ExecutionRequests<E>,
     pub should_override_builder: bool,
 }
 
@@ -294,7 +293,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> TryFrom<GetPayloadResponse<E>>
                 // Gloas payloads are handled via `BlockProposalContentsGloas`, not this path.
                 requests: match maybe_requests {
                     Some(ExecutionRequests::Electra(requests)) => Some(requests),
-                    Some(ExecutionRequests::Gloas(_)) => {
+                    Some(
+                        ExecutionRequests::Gloas(_)
+                        | ExecutionRequests::Heze(_)
+                        | ExecutionRequests::Izar(_),
+                    ) => {
                         return Err(Error::InvalidPayloadConversion);
                     }
                     None => None,
@@ -835,6 +838,38 @@ impl<E: EthSpec> ExecutionLayer<E> {
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(new);
+                    metrics::inc_counter(&metrics::EXECUTION_LAYER_PROPOSER_DATA_UPDATED);
+                }
+            }
+        }
+    }
+
+    /// Registers each proposer as a local validator. An existing entry keeps its fee recipient and
+    /// gas limit, and only its `update_epoch` is refreshed so it does not expire.
+    pub async fn insert_or_refresh_proposer_preparation<'a, I>(
+        &self,
+        update_epoch: Epoch,
+        proposer_data: I,
+    ) where
+        I: IntoIterator<Item = &'a ProposerPreparationData>,
+    {
+        let mut proposer_preparation_data = self.proposer_preparation_data().await;
+
+        for preparation_entry in proposer_data {
+            match proposer_preparation_data.entry(preparation_entry.validator_index) {
+                Entry::Occupied(mut entry) => {
+                    let existing = entry.get_mut();
+                    if existing.update_epoch < update_epoch {
+                        existing.update_epoch = update_epoch;
+                        metrics::inc_counter(&metrics::EXECUTION_LAYER_PROPOSER_DATA_UPDATED);
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(ProposerPreparationDataEntry {
+                        update_epoch,
+                        preparation_data: preparation_entry.clone(),
+                        gas_limit: None,
+                    });
                     metrics::inc_counter(&metrics::EXECUTION_LAYER_PROPOSER_DATA_UPDATED);
                 }
             }
@@ -1800,20 +1835,6 @@ impl<E: EthSpec> ExecutionLayer<E> {
         }
     }
 
-    pub async fn get_inclusion_list_v1(&self) -> Result<ProgressiveTransactions, Error> {
-        let capabilities = self.get_engine_capabilities(None).await?;
-
-        if capabilities.get_inclusion_list_v1 {
-            self.engine()
-                .request(|engine| async move { engine.api.get_inclusion_list_v1().await })
-                .await
-                .map_err(Box::new)
-                .map_err(Error::EngineError)
-        } else {
-            Err(Error::GetInclusionListNotSupported)
-        }
-    }
-
     pub async fn get_block_by_number(
         &self,
         query: BlockByNumberQuery<'_>,
@@ -2109,7 +2130,7 @@ mod test {
     use super::*;
     use crate::test_utils::{Block, MockExecutionLayer as GenericMockExecutionLayer};
     use task_executor::test_utils::TestRuntime;
-    use types::Spec;
+    use types::{ProgressiveTransactions, Spec};
 
     type MockExecutionLayer = GenericMockExecutionLayer<Spec>;
 
@@ -2135,7 +2156,7 @@ mod test {
         let payload = ExecutionPayloadGloas {
             block_hash,
             block_number,
-            transactions: ProgressiveTransactions::new(vec![
+            transactions: ProgressiveTransactions::<Spec>::new(vec![
                 ssz_types::ProgressiveVariableList::new(vec![0x01, 0x02, 0x03]).unwrap(),
             ])
             .unwrap(),
@@ -2174,6 +2195,67 @@ mod test {
             .await
             .expect("payload body request by hash should succeed");
         assert_eq!(bodies_by_hash, vec![Some(expected_body.clone()), None]);
+    }
+
+    #[tokio::test]
+    async fn preferences_refresh_existing_preparation_data() {
+        let runtime = TestRuntime::default();
+        let el = MockExecutionLayer::default_params(runtime.task_executor.clone()).el;
+        let validator_index = 7;
+        let vc_fee_recipient = Address::repeat_byte(0xc0);
+        let vc_gas_limit = Some(36_000_000);
+        let vc_data = ProposerPreparationData {
+            validator_index,
+            fee_recipient: vc_fee_recipient,
+        };
+        let preferences_data = ProposerPreparationData {
+            validator_index,
+            fee_recipient: Address::repeat_byte(0xaa),
+        };
+
+        el.update_proposer_preparation(Epoch::new(1), [(&vc_data, &vc_gas_limit)])
+            .await;
+        el.insert_or_refresh_proposer_preparation(Epoch::new(3), [&preferences_data])
+            .await;
+        el.clean_proposer_caches(Epoch::new(4)).await.unwrap();
+
+        let entry = el
+            .proposer_preparation_data()
+            .await
+            .get(&validator_index)
+            .cloned()
+            .expect("refreshed entry should survive cleanup");
+        assert_eq!(entry.update_epoch, Epoch::new(3));
+        assert_eq!(entry.preparation_data.fee_recipient, vc_fee_recipient);
+        assert_eq!(entry.gas_limit, vc_gas_limit);
+
+        el.insert_or_refresh_proposer_preparation(Epoch::new(2), [&preferences_data])
+            .await;
+        assert_eq!(
+            el.proposer_preparation_data()
+                .await
+                .get(&validator_index)
+                .map(|entry| entry.update_epoch),
+            Some(Epoch::new(3))
+        );
+
+        el.clean_proposer_caches(Epoch::new(6)).await.unwrap();
+        assert!(!el.has_proposer_preparation_data(validator_index).await);
+
+        el.insert_or_refresh_proposer_preparation(Epoch::new(6), [&preferences_data])
+            .await;
+        let entry = el
+            .proposer_preparation_data()
+            .await
+            .get(&validator_index)
+            .cloned()
+            .expect("expired entry should be inserted again");
+        assert_eq!(entry.update_epoch, Epoch::new(6));
+        assert_eq!(
+            entry.preparation_data.fee_recipient,
+            Address::repeat_byte(0xaa)
+        );
+        assert_eq!(entry.gas_limit, None);
     }
 
     #[tokio::test]

@@ -4,18 +4,20 @@
 //! This module exposes one function to extract each type of `SignatureSet` from a `BeaconBlock`.
 use bls::{AggregateSignature, PublicKey, PublicKeyBytes, Signature, SignatureSet};
 use ssz::DecodeError;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use tree_hash::TreeHash;
 use typenum::Unsigned;
 use types::{
-    AbstractExecPayload, AttesterSlashingRef, BeaconBlockRef, BeaconState, BeaconStateError,
-    BuilderIndex, ChainSpec, DepositData, Domain, Epoch, EthSpec, Fork, Hash256, InconsistentFork,
-    IndexedAttestation, IndexedAttestationRef, IndexedPayloadAttestation, ProposerSlashing,
-    SignedAggregateAndProof, SignedBeaconBlock, SignedBeaconBlockHeader,
-    SignedBlsToExecutionChange, SignedContributionAndProof, SignedExecutionPayloadBidRef,
-    SignedInclusionList, SignedProposerPreferences, SignedRoot, SignedVoluntaryExit, SigningData,
-    Slot, SyncAggregate, SyncAggregatorSelectionData, consts::gloas::BUILDER_INDEX_SELF_BUILD,
+    AbstractExecPayload, AttestationSignatureRef, AttesterSlashingRef, BeaconBlockRef, BeaconState,
+    BeaconStateError, BlockSignatureRef, BuilderIndex, ChainSpec, DepositData, Domain, Epoch,
+    EthSpec, Fork, Hash256, InconsistentFork, IndexedAttestation, IndexedAttestationRef,
+    IndexedPayloadAttestation, ProposerSlashingRef, SignedAggregateAndProof, SignedBeaconBlock,
+    SignedBeaconBlockHeaderRef, SignedBlsToExecutionChange, SignedContributionAndProof,
+    SignedExecutionPayloadBidRef, SignedProposerPreferences, SignedRoot, SignedVoluntaryExit,
+    SigningData, Slot, SyncAggregate, SyncAggregatorSelectionData,
+    consts::gloas::BUILDER_INDEX_SELF_BUILD,
 };
+use xmss::XmssSignature;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -92,6 +94,18 @@ where
             pk
         })
         .map(Cow::Owned)
+}
+
+/// Placeholder for the signature set of Izar: `signatures[i]` is valid if the XMSS key of
+/// `signers[i]` signed `message`. The signers are validators, or the builder of a bid.
+// TODO(izar): read the keys from the `BeaconState`, and let a `SignatureSet` hold XMSS signatures.
+// It must fail if `signatures` and `signers` have different lengths, before any `zip`.
+fn xmss_signature_set<'a, S: Borrow<XmssSignature>>(
+    _signers: &[u64],
+    _signatures: &[S],
+    _message: Hash256,
+) -> Result<SignatureSet<'a>> {
+    Err(BeaconStateError::MissingForIzar("XMSS keys").into())
 }
 
 /// A signature set that is valid if a block was signed by the expected block producer.
@@ -173,8 +187,15 @@ where
         block.signing_root(domain)
     };
 
+    let signature = match signed_block.signature() {
+        BlockSignatureRef::Bls(signature) => signature,
+        BlockSignatureRef::Xmss(signature) => {
+            return xmss_signature_set(&[proposer_index], std::slice::from_ref(signature), message);
+        }
+    };
+
     Ok(SignatureSet::single_pubkey(
-        signed_block.signature(),
+        signature,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -237,7 +258,7 @@ where
         .signing_root(domain);
 
     Ok(SignatureSet::single_pubkey(
-        block.body().randao_reveal(),
+        block.body().randao_reveal()?,
         get_pubkey(proposer_index as usize).ok_or(Error::ValidatorUnknown(proposer_index))?,
         message,
     ))
@@ -247,55 +268,66 @@ where
 pub fn proposer_slashing_signature_set<'a, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
-    proposer_slashing: &'a ProposerSlashing,
+    proposer_slashing: ProposerSlashingRef<'a>,
     spec: &'a ChainSpec,
 ) -> Result<(SignatureSet<'a>, SignatureSet<'a>)>
 where
     E: EthSpec,
     F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
 {
-    let proposer_index = proposer_slashing.signed_header_1.message.proposer_index as usize;
+    let proposer_index = proposer_slashing.proposer_index() as usize;
 
     Ok((
         block_header_signature_set(
             state,
-            &proposer_slashing.signed_header_1,
+            proposer_slashing.signed_header_1(),
             get_pubkey(proposer_index).ok_or(Error::ValidatorUnknown(proposer_index as u64))?,
             spec,
-        ),
+        )?,
         block_header_signature_set(
             state,
-            &proposer_slashing.signed_header_2,
+            proposer_slashing.signed_header_2(),
             get_pubkey(proposer_index).ok_or(Error::ValidatorUnknown(proposer_index as u64))?,
             spec,
-        ),
+        )?,
     ))
 }
 
 /// Returns a signature set that is valid if the given `pubkey` signed the `header`.
 fn block_header_signature_set<'a, E: EthSpec>(
     state: &'a BeaconState<E>,
-    signed_header: &'a SignedBeaconBlockHeader,
+    signed_header: SignedBeaconBlockHeaderRef<'a>,
     pubkey: Cow<'a, PublicKey>,
     spec: &'a ChainSpec,
-) -> SignatureSet<'a> {
+) -> Result<SignatureSet<'a>> {
     let domain = spec.get_domain(
-        signed_header.message.slot.epoch(E::slots_per_epoch()),
+        signed_header.message().slot.epoch(E::slots_per_epoch()),
         Domain::BeaconProposer,
         &state.fork(),
         state.genesis_validators_root(),
     );
 
-    let message = signed_header.message.signing_root(domain);
+    let message = signed_header.message().signing_root(domain);
 
-    SignatureSet::single_pubkey(&signed_header.signature, pubkey, message)
+    match signed_header {
+        SignedBeaconBlockHeaderRef::Base(header) => Ok(SignatureSet::single_pubkey(
+            &header.signature,
+            pubkey,
+            message,
+        )),
+        SignedBeaconBlockHeaderRef::Izar(header) => xmss_signature_set(
+            &[header.message.proposer_index],
+            std::slice::from_ref(&header.signature),
+            message,
+        ),
+    }
 }
 
 /// Returns the signature set for the given `indexed_attestation`.
 pub fn indexed_attestation_signature_set<'a, 'b, E, F>(
     state: &'a BeaconState<E>,
     get_pubkey: F,
-    signature: &'a AggregateSignature,
+    signature: AttestationSignatureRef<'a, E>,
     indexed_attestation: IndexedAttestationRef<'b, E>,
     spec: &'a ChainSpec,
 ) -> Result<SignatureSet<'a>>
@@ -319,14 +351,22 @@ where
 
     let message = indexed_attestation.data().signing_root(domain);
 
-    Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+    match signature {
+        AttestationSignatureRef::Bls(signature) => {
+            Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+        }
+        AttestationSignatureRef::Xmss(signatures) => {
+            let signers = indexed_attestation.attesting_indices_to_vec();
+            xmss_signature_set(&signers, signatures, message)
+        }
+    }
 }
 
 /// Returns the signature set for the given `indexed_attestation` but pubkeys are supplied directly
 /// instead of from the state.
 pub fn indexed_attestation_signature_set_from_pubkeys<'a, 'b, E, F>(
     get_pubkey: F,
-    signature: &'a AggregateSignature,
+    signature: AttestationSignatureRef<'a, E>,
     indexed_attestation: &'b IndexedAttestation<E>,
     fork: &Fork,
     genesis_validators_root: Hash256,
@@ -352,7 +392,15 @@ where
 
     let message = indexed_attestation.data().signing_root(domain);
 
-    Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+    match signature {
+        AttestationSignatureRef::Bls(signature) => {
+            Ok(SignatureSet::multiple_pubkeys(signature, pubkeys, message))
+        }
+        AttestationSignatureRef::Xmss(signatures) => {
+            let signers = indexed_attestation.attesting_indices_to_vec();
+            xmss_signature_set(&signers, signatures, message)
+        }
+    }
 }
 
 pub fn indexed_payload_attestation_signature_set<'a, 'b, E, F>(
@@ -447,7 +495,7 @@ where
     F: Fn(BuilderIndex) -> Option<Cow<'a, PublicKey>>,
 {
     let execution_payload_bid = signed_execution_payload_bid.message();
-    let builder_index = execution_payload_bid.builder_index();
+    let builder_index = execution_payload_bid.builder_index;
     if builder_index == BUILDER_INDEX_SELF_BUILD {
         // No signatures to verify in case of a self-build, but consensus code MUST check that
         // the signature is the point at infinity.
@@ -457,7 +505,7 @@ where
 
     let bid_epoch = signed_execution_payload_bid
         .message()
-        .slot()
+        .slot
         .epoch(E::slots_per_epoch());
     let bid_fork = spec.fork_at_epoch(bid_epoch);
     let domain = spec.get_domain(
@@ -470,46 +518,17 @@ where
     let pubkey = get_builder_pubkey(builder_index).ok_or(Error::BuilderUnknown(builder_index))?;
     let message = execution_payload_bid.signing_root(domain);
 
-    Ok(Some(SignatureSet::single_pubkey(
-        signed_execution_payload_bid.signature(),
-        pubkey,
-        message,
-    )))
-}
-
-/// A signature set that is valid if the `SignedInclusionList` was signed by the inclusion list
-/// committee member at `message.validator_index` ([New in Heze:EIP7805]).
-///
-/// The domain is computed at the inclusion list's own slot epoch, not the state's current epoch.
-pub fn inclusion_list_signature_set<'a, E, F>(
-    get_pubkey: F,
-    signed_inclusion_list: &'a SignedInclusionList,
-    genesis_validators_root: Hash256,
-    spec: &'a ChainSpec,
-) -> Result<SignatureSet<'a>>
-where
-    E: EthSpec,
-    F: Fn(usize) -> Option<Cow<'a, PublicKey>>,
-{
-    let message = &signed_inclusion_list.message;
-    let validator_index = message.validator_index;
-
-    let epoch = message.slot.epoch(E::slots_per_epoch());
-    let fork = spec.fork_at_epoch(epoch);
-    let domain = spec.get_domain(
-        epoch,
-        Domain::InclusionListCommittee,
-        &fork,
-        genesis_validators_root,
-    );
-
-    let signing_root = message.signing_root(domain);
-
-    Ok(SignatureSet::single_pubkey(
-        &signed_inclusion_list.signature,
-        get_pubkey(validator_index as usize).ok_or(Error::ValidatorUnknown(validator_index))?,
-        signing_root,
-    ))
+    match signed_execution_payload_bid {
+        SignedExecutionPayloadBidRef::Gloas(bid) => Ok(Some(SignatureSet::single_pubkey(
+            &bid.signature,
+            pubkey,
+            message,
+        ))),
+        SignedExecutionPayloadBidRef::Izar(bid) => {
+            let signatures = std::slice::from_ref(&bid.signature);
+            xmss_signature_set(&[builder_index], signatures, message).map(Some)
+        }
+    }
 }
 
 /// Returns the signature set for the given `attester_slashing` and corresponding `pubkeys`.
@@ -848,94 +867,4 @@ where
         participant_pubkeys,
         message,
     )))
-}
-
-#[cfg(all(test, not(feature = "fake_crypto")))]
-mod inclusion_list_signature_tests {
-    use super::{get_pubkey_from_state, inclusion_list_signature_set};
-    use beacon_chain::test_utils::{BeaconChainHarness, EphemeralHarnessType};
-    use types::{Domain, EthSpec, Hash256, InclusionList, SignedInclusionList, SignedRoot, Spec};
-
-    type E = Spec;
-    const VALIDATOR_COUNT: usize = 16;
-
-    fn harness() -> BeaconChainHarness<EphemeralHarnessType<E>> {
-        BeaconChainHarness::builder(E::default())
-            .default_spec()
-            .deterministic_keypairs(VALIDATOR_COUNT)
-            .fresh_ephemeral_store()
-            .mock_execution_layer()
-            .build()
-    }
-
-    #[test]
-    fn verifies_a_valid_signature() {
-        let harness = harness();
-        let state = harness.get_current_state();
-        let spec = harness.spec.clone();
-        let validator_index = 3usize;
-
-        let message = InclusionList {
-            slot: state.slot(),
-            validator_index: validator_index as u64,
-            dependent_root: Hash256::ZERO,
-            transactions: Default::default(),
-        };
-        let epoch = message.slot.epoch(E::slots_per_epoch());
-        let domain = spec.get_domain(
-            epoch,
-            Domain::InclusionListCommittee,
-            &spec.fork_at_epoch(epoch),
-            state.genesis_validators_root(),
-        );
-        let signature = harness.validator_keypairs[validator_index]
-            .sk
-            .sign(message.signing_root(domain));
-        let signed = SignedInclusionList { message, signature };
-
-        let set = inclusion_list_signature_set::<E, _>(
-            |i| get_pubkey_from_state(&state, i),
-            &signed,
-            state.genesis_validators_root(),
-            &spec,
-        )
-        .unwrap();
-        assert!(set.verify());
-    }
-
-    #[test]
-    fn rejects_a_signature_from_another_validator() {
-        let harness = harness();
-        let state = harness.get_current_state();
-        let spec = harness.spec.clone();
-        let claimed_index = 3usize;
-        let signer_index = 4usize;
-
-        let message = InclusionList {
-            slot: state.slot(),
-            validator_index: claimed_index as u64,
-            dependent_root: Hash256::ZERO,
-            transactions: Default::default(),
-        };
-        let epoch = message.slot.epoch(E::slots_per_epoch());
-        let domain = spec.get_domain(
-            epoch,
-            Domain::InclusionListCommittee,
-            &spec.fork_at_epoch(epoch),
-            state.genesis_validators_root(),
-        );
-        let signature = harness.validator_keypairs[signer_index]
-            .sk
-            .sign(message.signing_root(domain));
-        let signed = SignedInclusionList { message, signature };
-
-        let set = inclusion_list_signature_set::<E, _>(
-            |i| get_pubkey_from_state(&state, i),
-            &signed,
-            state.genesis_validators_root(),
-            &spec,
-        )
-        .unwrap();
-        assert!(!set.verify());
-    }
 }

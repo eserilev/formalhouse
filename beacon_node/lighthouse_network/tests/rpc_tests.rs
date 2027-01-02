@@ -6,7 +6,7 @@ use crate::common::{Protocol, build_tracing_subscriber};
 use bls::Signature;
 use fixed_bytes::FixedBytesExtended;
 use libp2p::PeerId;
-use lighthouse_network::rpc::{RequestType, methods::*};
+use lighthouse_network::rpc::{RPCError, RequestType, methods::*};
 use lighthouse_network::service::api_types::{
     BlobsByRangeRequestId, BlocksByRangeRequestId, ComponentsByRangeRequestId,
     CustodyBackFillBatchRequestId, CustodyBackfillBatchId, DataColumnsByRangeRequestId,
@@ -25,7 +25,7 @@ use types::{
     BlobSidecar, ChainSpec, DataColumnSidecar, DataColumnSidecarFulu, DataColumnSidecarGloas,
     DataColumnsByRootIdentifier, EmptyBlock, Epoch, EthSpec, ForkName, Hash256, KzgCommitment,
     KzgProof, LightClientUpdate, LightClientUpdateCapella, SignedBeaconBlock,
-    SignedBeaconBlockHeader, Slot, Spec, SyncAggregate, SyncCommittee,
+    SignedBeaconBlockHeaderBase, Slot, Spec, SyncAggregate, SyncCommittee,
 };
 
 type E = Spec;
@@ -199,15 +199,15 @@ fn test_tcp_blocks_by_range_chunked_rpc() {
 
         // BlocksByRange Response
         let full_block = BeaconBlock::Base(BeaconBlockBase::<E>::full(&spec));
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_base = Response::BlocksByRange(Some(Arc::new(signed_full_block)));
 
         let full_block = BeaconBlock::Altair(BeaconBlockAltair::<E>::full(&spec));
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_altair = Response::BlocksByRange(Some(Arc::new(signed_full_block)));
 
         let full_block = bellatrix_block_small(&spec);
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_bellatrix_small =
             Response::BlocksByRange(Some(Arc::new(signed_full_block)));
 
@@ -586,8 +586,9 @@ fn test_tcp_blocks_by_range_over_limit() {
         .await;
 
         // BlocksByRange Request
+        // Requests are always negotiated as V2, so the receiver only recognises a V2 request.
         let rpc_request =
-            RequestType::BlocksByRange(OldBlocksByRangeRequest::V1(OldBlocksByRangeRequestV1 {
+            RequestType::BlocksByRange(OldBlocksByRangeRequest::V2(OldBlocksByRangeRequestV2 {
                 start_slot: 0,
                 count: messages_to_send,
                 step: 1,
@@ -595,7 +596,7 @@ fn test_tcp_blocks_by_range_over_limit() {
 
         // BlocksByRange Response
         let full_block = bellatrix_block_large(&spec);
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_bellatrix_large =
             Response::BlocksByRange(Some(Arc::new(signed_full_block)));
 
@@ -610,12 +611,22 @@ fn test_tcp_blocks_by_range_over_limit() {
                             .send_request(peer_id, None, rpc_request.clone())
                             .unwrap();
                     }
-                    // The request will fail because the sender will refuse to send anything > MAX_RPC_SIZE
+                    // The request will fail because the receiver will refuse to send anything
+                    // > MAX_RPC_SIZE. The stream is cut off in the middle of the first chunk.
                     NetworkEvent::RPCFailed {
-                        sync_request_id, ..
+                        sync_request_id,
+                        error,
+                        ..
                     } => {
                         assert!(sync_request_id.is_none());
+                        assert!(
+                            matches!(error, RPCError::IoError(_)),
+                            "unexpected error: {error:?}"
+                        );
                         return;
+                    }
+                    NetworkEvent::ResponseReceived { response, .. } => {
+                        panic!("Sender should not receive a response: {response:?}");
                     }
                     _ => {} // Ignore other behaviour events
                 }
@@ -702,7 +713,7 @@ fn test_tcp_blocks_by_range_chunked_rpc_terminates_correctly() {
 
         // BlocksByRange Response
         let empty_block = BeaconBlock::empty(&spec);
-        let empty_signed = SignedBeaconBlock::from_block(empty_block, Signature::empty());
+        let empty_signed = SignedBeaconBlock::with_empty_signature(empty_block);
         let rpc_response = Response::BlocksByRange(Some(Arc::new(empty_signed)));
 
         // keep count of the number of messages received
@@ -835,7 +846,7 @@ fn test_tcp_blocks_by_range_single_empty_rpc() {
 
         // BlocksByRange Response
         let empty_block = BeaconBlock::empty(&spec);
-        let empty_signed = SignedBeaconBlock::from_block(empty_block, Signature::empty());
+        let empty_signed = SignedBeaconBlock::with_empty_signature(empty_block);
         let rpc_response = Response::BlocksByRange(Some(Arc::new(empty_signed)));
 
         let messages_to_send = 1;
@@ -967,15 +978,15 @@ fn test_tcp_blocks_by_root_chunked_rpc() {
 
         // BlocksByRoot Response
         let full_block = BeaconBlock::Base(BeaconBlockBase::<E>::full(&spec));
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_base = Response::BlocksByRoot(Some(Arc::new(signed_full_block)));
 
         let full_block = BeaconBlock::Altair(BeaconBlockAltair::<E>::full(&spec));
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_altair = Response::BlocksByRoot(Some(Arc::new(signed_full_block)));
 
         let full_block = bellatrix_block_small(&spec);
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response_bellatrix_small =
             Response::BlocksByRoot(Some(Arc::new(signed_full_block)));
 
@@ -1139,7 +1150,7 @@ fn test_tcp_columns_by_root_chunked_rpc_for_fork(fork_name: ForkName) {
         } else {
             Arc::new(DataColumnSidecar::Fulu(DataColumnSidecarFulu {
                 index: 1,
-                signed_block_header: SignedBeaconBlockHeader {
+                signed_block_header: SignedBeaconBlockHeaderBase {
                     message: BeaconBlockHeader {
                         slot,
                         proposer_index: 1,
@@ -1307,7 +1318,7 @@ fn test_tcp_columns_by_range_chunked_rpc_for_fork(fork_name: ForkName) {
         } else {
             Arc::new(DataColumnSidecar::Fulu(DataColumnSidecarFulu {
                 index: 1,
-                signed_block_header: SignedBeaconBlockHeader {
+                signed_block_header: SignedBeaconBlockHeaderBase {
                     message: BeaconBlockHeader {
                         slot,
                         proposer_index: 1,
@@ -1469,7 +1480,7 @@ fn test_tcp_blocks_by_root_chunked_rpc_terminates_correctly() {
 
         // BlocksByRoot Response
         let full_block = BeaconBlock::Base(BeaconBlockBase::<E>::full(&spec));
-        let signed_full_block = SignedBeaconBlock::from_block(full_block, Signature::empty());
+        let signed_full_block = SignedBeaconBlock::with_empty_signature(full_block);
         let rpc_response = Response::BlocksByRoot(Some(Arc::new(signed_full_block)));
 
         // keep count of the number of messages received

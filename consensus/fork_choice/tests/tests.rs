@@ -60,6 +60,13 @@ impl ForkChoiceTest {
         Self::new_with_chain_config(ChainConfig::default())
     }
 
+    fn with_attester_slashings() -> Self {
+        Self::new_with_chain_config(ChainConfig {
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
+            ..ChainConfig::default()
+        })
+    }
+
     /// Creates a new tester with a custom chain config.
     pub fn new_with_chain_config(chain_config: ChainConfig) -> Self {
         // Run fork choice tests against the fork named by `FORK_NAME` when the `fork_from_env`
@@ -515,7 +522,7 @@ impl ForkChoiceTest {
             attester_index: validator_index as u64,
             committee_index,
             data: attestation.data().clone(),
-            signature: attestation.signature().clone(),
+            signature: attestation.signature_bls().unwrap().clone(),
         };
 
         let mut verified_attestation = self
@@ -652,7 +659,7 @@ async fn justified_balances() {
 /// checkpoint state.
 #[tokio::test]
 async fn justified_balances_with_attester_slashing() {
-    let test = ForkChoiceTest::new()
+    let test = ForkChoiceTest::with_attester_slashings()
         .apply_blocks_while(|_, state| state.finalized_checkpoint().epoch == 0)
         .await
         .unwrap()
@@ -675,7 +682,7 @@ async fn justified_balances_with_attester_slashing() {
 /// balances even though it is present in the state that populates the balances cache entry.
 #[tokio::test]
 async fn justified_balances_with_slashing_after_skipped_boundary() {
-    let test = ForkChoiceTest::new()
+    let test = ForkChoiceTest::with_attester_slashings()
         .apply_blocks_while(|_, state| state.finalized_checkpoint().epoch == 0)
         .await
         .unwrap()
@@ -856,6 +863,9 @@ async fn invalid_attestation_empty_bitfield() {
                     att.attesting_indices = vec![].try_into().unwrap();
                 }
                 IndexedAttestation::Gloas(att) => {
+                    att.attesting_indices = Default::default();
+                }
+                IndexedAttestation::Izar(att) => {
                     att.attesting_indices = Default::default();
                 }
             },
@@ -1495,7 +1505,7 @@ async fn weak_subjectivity_check_epoch_boundary_is_skip_slot_failure() {
 /// where the slashed validator is a target attester in previous / current epoch.
 #[tokio::test]
 async fn progressive_balances_cache_attester_slashing() {
-    ForkChoiceTest::new()
+    ForkChoiceTest::with_attester_slashings()
         // first two epochs
         .apply_blocks_while(|_, state| state.finalized_checkpoint().epoch == 0)
         .await

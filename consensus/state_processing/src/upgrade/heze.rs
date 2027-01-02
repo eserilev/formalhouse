@@ -1,9 +1,6 @@
-use ssz_types::BitVector;
+use milhouse::ProgressiveList;
 use std::mem;
-use types::{
-    BeaconState, BeaconStateError as Error, BeaconStateHeze, ChainSpec, EthSpec,
-    ExecutionPayloadBidHeze, Fork,
-};
+use types::{BeaconState, BeaconStateError as Error, BeaconStateHeze, ChainSpec, EthSpec, Fork};
 
 /// Transform a `Gloas` state into a `Heze` state.
 pub fn upgrade_to_heze<E: EthSpec>(
@@ -43,10 +40,6 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         block_roots: pre.block_roots.clone(),
         state_roots: pre.state_roots.clone(),
         historical_roots: mem::take(&mut pre.historical_roots),
-        // Eth1
-        eth1_data: pre.eth1_data.clone(),
-        eth1_data_votes: mem::take(&mut pre.eth1_data_votes),
-        eth1_deposit_index: pre.eth1_deposit_index,
         // Registry
         validators: mem::take(&mut pre.validators),
         balances: mem::take(&mut pre.balances),
@@ -68,32 +61,12 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         current_sync_committee: pre.current_sync_committee.clone(),
         next_sync_committee: pre.next_sync_committee.clone(),
         // Execution Bid
-        // [New in Heze:EIP7805] the bid gains `inclusion_list_bits`; carry the shared Gloas
-        // fields forward and default the new field to empty (no bits computed at upgrade).
-        latest_execution_payload_bid: {
-            let pre_bid = &pre.latest_execution_payload_bid;
-            ExecutionPayloadBidHeze {
-                parent_block_hash: pre_bid.parent_block_hash,
-                parent_block_root: pre_bid.parent_block_root,
-                block_hash: pre_bid.block_hash,
-                prev_randao: pre_bid.prev_randao,
-                fee_recipient: pre_bid.fee_recipient,
-                gas_limit: pre_bid.gas_limit,
-                builder_index: pre_bid.builder_index,
-                slot: pre_bid.slot,
-                value: pre_bid.value,
-                execution_payment: pre_bid.execution_payment,
-                blob_kzg_commitments: pre_bid.blob_kzg_commitments.clone(),
-                execution_requests_root: pre_bid.execution_requests_root,
-                inclusion_list_bits: BitVector::new(),
-            }
-        },
+        latest_execution_payload_bid: pre.latest_execution_payload_bid.clone(),
         // Capella
         next_withdrawal_index: pre.next_withdrawal_index,
         next_withdrawal_validator_index: pre.next_withdrawal_validator_index,
         historical_summaries: pre.historical_summaries.clone(),
         // Electra
-        deposit_requests_start_index: pre.deposit_requests_start_index,
         deposit_balance_to_consume: pre.deposit_balance_to_consume,
         exit_balance_to_consume: pre.exit_balance_to_consume,
         earliest_exit_epoch: pre.earliest_exit_epoch,
@@ -112,6 +85,9 @@ pub fn upgrade_state_to_heze<E: EthSpec>(
         latest_block_hash: pre.latest_block_hash,
         payload_expected_withdrawals: mem::take(&mut pre.payload_expected_withdrawals),
         ptc_window: pre.ptc_window.clone(),
+        // Heze
+        validator_pq_registrations: ProgressiveList::default(),
+        builder_pq_registrations: ProgressiveList::default(),
         // Caches
         total_active_balance: pre.total_active_balance,
         progressive_balances_cache: mem::take(&mut pre.progressive_balances_cache),

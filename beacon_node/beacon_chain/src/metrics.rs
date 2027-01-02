@@ -1561,33 +1561,6 @@ pub static PAYLOAD_ATTESTATION_GOSSIP_VERIFICATION_TIMES: LazyLock<Result<Histog
             "Full runtime of payload attestation gossip verification",
         )
     });
-pub static INCLUSION_LIST_PROCESSING_REQUESTS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
-    try_create_int_counter(
-        "beacon_inclusion_list_processing_requests_total",
-        "Count of all inclusion lists submitted for processing",
-    )
-});
-pub static INCLUSION_LIST_PROCESSING_SUCCESSES: LazyLock<Result<IntCounter>> =
-    LazyLock::new(|| {
-        try_create_int_counter(
-            "beacon_inclusion_list_processing_successes_total",
-            "Number of inclusion lists verified for gossip",
-        )
-    });
-pub static INCLUSION_LIST_EQUIVOCATIONS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
-    try_create_int_counter(
-        "beacon_inclusion_list_equivocations_total",
-        "Number of validators flagged for sending two different inclusion lists",
-    )
-});
-pub static INCLUSION_LIST_TRANSACTIONS_PREPARE_EXECUTION_PAYLOAD_TOTAL: LazyLock<
-    Result<IntCounter>,
-> = LazyLock::new(|| {
-    try_create_int_counter(
-        "beacon_inclusion_list_transactions_prepare_execution_payload_total",
-        "Total number of inclusion list transactions sent when preparing execution payload",
-    )
-});
 pub static SYNC_MESSAGE_EQUIVOCATIONS: LazyLock<Result<IntCounter>> = LazyLock::new(|| {
     try_create_int_counter(
         "sync_message_equivocations_total",
@@ -2389,10 +2362,13 @@ fn scrape_head_state<E: EthSpec>(state: &BeaconState<E>, state_root: Hash256) {
         &HEAD_STATE_VALIDATOR_BALANCES,
         state.balances().iter().sum(),
     );
-    set_gauge_by_u64(&HEAD_STATE_ETH1_DEPOSIT_INDEX, state.eth1_deposit_index());
+    set_gauge_by_u64(
+        &HEAD_STATE_ETH1_DEPOSIT_INDEX,
+        state.eth1_deposit_index().unwrap_or_default(),
+    );
     set_gauge_by_u64(
         &HEAD_STATE_ETH1_DEPOSITS_INTEROP,
-        state.eth1_data().deposit_count,
+        state.eth1_data().map_or(0, |data| data.deposit_count),
     );
 
     let mut num_active: usize = 0;

@@ -2,8 +2,8 @@ use crate::data_availability_checker::AvailabilityCheckError;
 pub use crate::data_availability_checker::{
     AvailableBlock, AvailableBlockData, MaybeAvailableBlock,
 };
+use crate::payload_envelope_verification::AvailableEnvelope;
 use crate::payload_envelope_verification::gossip_verified_envelope::verify_envelope_consistency;
-use crate::payload_envelope_verification::{AvailableEnvelope, EnvelopeError};
 use crate::{BeaconChainTypes, CustodyContext, PayloadVerificationOutcome};
 use state_processing::ConsensusContext;
 use std::fmt::{Debug, Formatter};
@@ -142,7 +142,7 @@ impl<E: EthSpec> RangeSyncBlock<E> {
     /// In the `None` case, we cannot guarantee that the payload is empty until we
     /// process the block that builds on top of this block.
     ///
-    /// Expects `block.canonical_root() == envelope.beacon_block_root` as they are coupled.
+    /// Expects `block.canonical_root() == envelope.beacon_block_root()` as they are coupled.
     /// Caller must ensure that `block_root == block.canonical_root()`.
     pub fn new_gloas(
         block_root: Hash256,
@@ -153,9 +153,8 @@ impl<E: EthSpec> RangeSyncBlock<E> {
             let execution_bid = block
                 .message()
                 .body()
-                .signed_execution_payload_bid()
-                .map_err(|e| format!("missing signed_execution_payload_bid: {e:?}"))?
-                .message();
+                .execution_payload_bid()
+                .map_err(|e| format!("missing signed_execution_payload_bid: {e:?}"))?;
             // Skip the finalized-slot check; range sync imports historical (finalized) blocks.
             let latest_finalized_slot = Slot::new(0);
             verify_envelope_consistency(
@@ -165,18 +164,6 @@ impl<E: EthSpec> RangeSyncBlock<E> {
                 latest_finalized_slot,
             )
             .map_err(|e| format!("Inconsistent envelope: {e:?}"))?;
-            // Sync-only check, deliberately not part of gossip validation: needed before
-            // recomputing the execution block hash, which takes this root as input.
-            let parent_beacon_block_root = envelope.message().parent_beacon_block_root;
-            if parent_beacon_block_root != block.message().parent_root() {
-                return Err(format!(
-                    "Inconsistent envelope: {:?}",
-                    EnvelopeError::ParentBeaconBlockRootMismatch {
-                        block: block.message().parent_root(),
-                        envelope: parent_beacon_block_root,
-                    }
-                ));
-            }
         }
 
         Ok(Self::Gloas {
@@ -567,7 +554,6 @@ mod tests {
     use super::*;
     use crate::custody_context::NodeCustodyType;
     use crate::test_utils::test_custody_context;
-    use bls::Signature;
     use types::{BeaconBlockGloas, EmptyBlock, Spec};
 
     type E = Spec;
@@ -577,9 +563,8 @@ mod tests {
     #[test]
     fn range_sync_block_new_rejects_gloas_block() {
         let spec = Arc::new(Spec::default_spec());
-        let block = Arc::new(SignedBeaconBlock::from_block(
+        let block = Arc::new(SignedBeaconBlock::with_empty_signature(
             BeaconBlockGloas::empty(&spec).into(),
-            Signature::empty(),
         ));
         let custody_context = test_custody_context::<E>(NodeCustodyType::Supernode, spec);
 

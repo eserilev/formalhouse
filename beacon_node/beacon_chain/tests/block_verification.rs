@@ -4,6 +4,7 @@ use beacon_chain::block_verification_types::{AsBlock, ExecutedBlock, LookupBlock
 use beacon_chain::custody_context::CustodyContext;
 use beacon_chain::data_availability_checker::{AvailabilityCheckError, AvailableBlockData};
 use beacon_chain::data_column_verification::CustodyDataColumn;
+use beacon_chain::observed_block_producers::SeenBlock;
 use beacon_chain::payload_envelope_verification::AvailableEnvelope;
 use beacon_chain::{
     AvailabilityProcessingStatus, BeaconChain, BeaconChainTypes, ExecutionPendingBlock,
@@ -27,7 +28,10 @@ use slasher::{Config as SlasherConfig, Slasher};
 use state_processing::GloasVerificationContext;
 use state_processing::{
     BlockProcessingError, BlockSignatureStrategy, ConsensusContext, VerifyBlockRoot,
-    common::{attesting_indices_base, attesting_indices_electra, attesting_indices_gloas},
+    common::{
+        attesting_indices_base, attesting_indices_electra, attesting_indices_gloas,
+        attesting_indices_izar,
+    },
     per_block_processing, per_slot_processing,
 };
 use std::marker::PhantomData;
@@ -154,11 +158,19 @@ fn get_harness(
     validator_count: usize,
     node_custody_type: NodeCustodyType,
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
+    get_harness_with_config(validator_count, node_custody_type, ChainConfig::default())
+}
+
+fn get_harness_with_config(
+    validator_count: usize,
+    node_custody_type: NodeCustodyType,
+    config: ChainConfig,
+) -> BeaconChainHarness<EphemeralHarnessType<E>> {
     let harness = BeaconChainHarness::builder(Spec::default())
         .default_spec()
         .chain_config(ChainConfig {
             archive: true,
-            ..ChainConfig::default()
+            ..config
         })
         .keypairs(KEYPAIRS[0..validator_count].to_vec())
         .node_custody_type(node_custody_type)
@@ -204,7 +216,7 @@ where
     T: BeaconChainTypes<EthSpec = E>,
 {
     let block_root = block.canonical_root();
-    if let Ok(bid) = block.message().body().signed_execution_payload_bid() {
+    if let Ok(bid) = block.message().body().execution_payload_bid() {
         let columns = match data_sidecars {
             Some(DataSidecars::DataColumns(columns)) => columns
                 .iter()
@@ -329,8 +341,9 @@ fn update_proposal_signatures(
 fn update_envelope_block_root(snapshot: &mut SegmentSnapshot) {
     if let Some(envelope) = snapshot.execution_envelope.as_ref() {
         let mut envelope = envelope.as_ref().clone();
-        envelope.message.beacon_block_root = snapshot.beacon_block.canonical_root();
-        envelope.message.parent_beacon_block_root = snapshot.beacon_block.parent_root();
+        *envelope.message_mut().beacon_block_root_mut() = snapshot.beacon_block.canonical_root();
+        *envelope.message_mut().parent_beacon_block_root_mut() =
+            snapshot.beacon_block.parent_root();
         snapshot.execution_envelope = Some(Arc::new(envelope));
     }
 }
@@ -341,7 +354,7 @@ fn update_parent_roots(snapshots: &mut [SegmentSnapshot], blobs: &mut [Option<Da
         if let (Some(child), Some(child_blobs)) = (snapshots.get_mut(i + 1), blobs.get_mut(i + 1)) {
             let (mut block, signature) = child.beacon_block.as_ref().clone().deconstruct();
             *block.parent_root_mut() = root;
-            let new_child = Arc::new(SignedBeaconBlock::from_block(block, signature));
+            let new_child = Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
             if let Some(data_sidecars) = child_blobs {
                 match data_sidecars {
                     DataSidecars::Blobs(blobs) => {
@@ -368,7 +381,11 @@ fn update_blob_signed_header<E: EthSpec>(
             blob: old_blob_sidecar.blob.clone(),
             kzg_commitment: old_blob_sidecar.kzg_commitment,
             kzg_proof: old_blob_sidecar.kzg_proof,
-            signed_block_header: signed_block.signed_block_header(),
+            signed_block_header: signed_block
+                .signed_block_header()
+                .as_base()
+                .unwrap()
+                .clone(),
             kzg_commitment_inclusion_proof: signed_block
                 .message()
                 .body()
@@ -392,7 +409,11 @@ fn update_data_column_signed_header<E: EthSpec>(
                     column: old_sidecar.column.clone(),
                     kzg_commitments: old_sidecar.kzg_commitments.clone(),
                     kzg_proofs: old_sidecar.kzg_proofs.clone(),
-                    signed_block_header: signed_block.signed_block_header(),
+                    signed_block_header: signed_block
+                        .signed_block_header()
+                        .as_base()
+                        .unwrap()
+                        .clone(),
                     kzg_commitments_inclusion_proof: signed_block
                         .message()
                         .body()
@@ -537,7 +558,7 @@ async fn chain_segment_non_linear_parent_roots() {
     let (mut block, signature) = blocks[3].as_block().clone().deconstruct();
     *block.parent_root_mut() = Hash256::zero();
 
-    let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature));
+    let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
     blocks[3] = if mutated_block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass None to the envelope here because this is testing non linear parent roots and not envelope
         RangeSyncBlock::new_gloas(mutated_block.canonical_root(), mutated_block, None).unwrap()
@@ -583,7 +604,7 @@ async fn chain_segment_non_linear_slots() {
             .collect();
     let (mut block, signature) = blocks[3].as_block().clone().deconstruct();
     *block.slot_mut() = Slot::new(0);
-    let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature));
+    let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
     blocks[3] = if mutated_block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass None to the envelope here because this is testing non linear slots and not envelope
         RangeSyncBlock::new_gloas(mutated_block.canonical_root(), mutated_block, None).unwrap()
@@ -619,7 +640,7 @@ async fn chain_segment_non_linear_slots() {
             .collect();
     let (mut block, signature) = blocks[3].as_block().clone().deconstruct();
     *block.slot_mut() = blocks[2].slot();
-    let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature));
+    let mutated_block = Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
     blocks[3] = if mutated_block.fork_name_unchecked().gloas_enabled() {
         // Fine to pass None to the envelope here because this is testing non linear slots and not envelope
         RangeSyncBlock::new_gloas(mutated_block.canonical_root(), mutated_block, None).unwrap()
@@ -758,7 +779,15 @@ async fn assert_invalid_signature(
 async fn get_invalid_sigs_harness(
     chain_segment: &[SegmentSnapshot],
 ) -> BeaconChainHarness<EphemeralHarnessType<E>> {
-    let harness = get_harness(VALIDATOR_COUNT, NodeCustodyType::Fullnode);
+    // Exercise signature verification even for slashings suspended by EIP-8560.
+    let harness = get_harness_with_config(
+        VALIDATOR_COUNT,
+        NodeCustodyType::Fullnode,
+        ChainConfig {
+            attester_slashings_disabled_epoch: Some(types::Epoch::max_value()),
+            ..ChainConfig::default()
+        },
+    );
     store_envelopes_for_chain_segment(chain_segment, &harness);
     harness
         .chain
@@ -778,10 +807,8 @@ async fn invalid_signature_gossip_block() {
             .as_ref()
             .clone()
             .deconstruct();
-        snapshots[block_index].beacon_block = Arc::new(SignedBeaconBlock::from_block(
-            block.clone(),
-            junk_signature(),
-        ));
+        snapshots[block_index].beacon_block =
+            Arc::new(SignedBeaconBlock::from_block(block.clone(), junk_signature()).unwrap());
         // Import all the ancestors before the `block_index` block.
         let ancestor_blocks = chain_segment
             .iter()
@@ -802,7 +829,7 @@ async fn invalid_signature_gossip_block() {
             .await
             .into_block_error()
             .expect("should import all blocks prior to the one being tested");
-        let signed_block = SignedBeaconBlock::from_block(block, junk_signature());
+        let signed_block = SignedBeaconBlock::from_block(block, junk_signature()).unwrap();
         let block_root = signed_block.canonical_root();
         let lookup_block = LookupBlock::new(block_root, Arc::new(signed_block));
         let process_res = harness
@@ -839,10 +866,8 @@ async fn invalid_signature_block_proposal() {
             .as_ref()
             .clone()
             .deconstruct();
-        snapshots[block_index].beacon_block = Arc::new(SignedBeaconBlock::from_block(
-            block.clone(),
-            junk_signature(),
-        ));
+        snapshots[block_index].beacon_block =
+            Arc::new(SignedBeaconBlock::from_block(block.clone(), junk_signature()).unwrap());
         let blocks: Vec<RangeSyncBlock<E>> = snapshots
             .iter()
             .zip(chain_segment_blobs.iter())
@@ -884,9 +909,9 @@ async fn invalid_signature_randao_reveal() {
             .as_ref()
             .clone()
             .deconstruct();
-        *block.body_mut().randao_reveal_mut() = junk_signature();
+        *block.body_mut().randao_reveal_mut().unwrap() = junk_signature();
         snapshots[block_index].beacon_block =
-            Arc::new(SignedBeaconBlock::from_block(block, signature));
+            Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
         update_envelope_block_root(&mut snapshots[block_index]);
         update_parent_roots(&mut snapshots, &mut chain_segment_blobs);
         update_proposal_signatures(&mut snapshots, &harness);
@@ -914,22 +939,22 @@ async fn invalid_signature_proposer_slashing() {
             .as_ref()
             .clone()
             .deconstruct();
-        let proposer_slashing = ProposerSlashing {
-            signed_header_1: SignedBeaconBlockHeader {
+        let proposer_slashing = ProposerSlashingBase {
+            signed_header_1: SignedBeaconBlockHeaderBase {
                 message: block.block_header(),
                 signature: junk_signature(),
             },
-            signed_header_2: SignedBeaconBlockHeader {
+            signed_header_2: SignedBeaconBlockHeaderBase {
                 message: block.block_header(),
                 signature: junk_signature(),
             },
         };
         block
             .body_mut()
-            .proposer_slashings_push(proposer_slashing)
+            .proposer_slashings_push(proposer_slashing.into())
             .expect("should update proposer slashing");
         snapshots[block_index].beacon_block =
-            Arc::new(SignedBeaconBlock::from_block(block, signature));
+            Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
         update_envelope_block_root(&mut snapshots[block_index]);
         update_parent_roots(&mut snapshots, &mut chain_segment_blobs);
         update_proposal_signatures(&mut snapshots, &harness);
@@ -1075,9 +1100,24 @@ async fn invalid_signature_attester_slashing() {
                     })
                     .unwrap();
             }
+            BeaconBlockBodyRefMut::Izar(blk) => {
+                // An Izar attestation has one signature per attester, so an empty list is invalid.
+                let slashing = attester_slashing.as_electra().unwrap().clone();
+                let attestation = IndexedAttestationIzar {
+                    attesting_indices: ssz_types::ProgressiveVariableList::new(vec![0]).unwrap(),
+                    data: slashing.attestation_1.data,
+                    signature: Arc::new(XmssSignatures::<E>::empty()),
+                };
+                blk.attester_slashings
+                    .push(AttesterSlashingIzar {
+                        attestation_1: attestation.clone(),
+                        attestation_2: attestation,
+                    })
+                    .unwrap();
+            }
         }
         snapshots[block_index].beacon_block =
-            Arc::new(SignedBeaconBlock::from_block(block, signature));
+            Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
         update_envelope_block_root(&mut snapshots[block_index]);
         update_parent_roots(&mut snapshots, &mut chain_segment_blobs);
         update_proposal_signatures(&mut snapshots, &harness);
@@ -1108,12 +1148,12 @@ async fn invalid_signature_attestation() {
             .clone()
             .deconstruct();
         if let Some(mut att) = block.body_mut().attestations_mut().next() {
-            *att.signature_mut() = junk_aggregate_signature();
+            *att.signature_bls_mut().unwrap() = junk_aggregate_signature();
         }
 
         if block.body().attestations_len() > 0 {
             snapshots[block_index].beacon_block =
-                Arc::new(SignedBeaconBlock::from_block(block, signature));
+                Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
             update_envelope_block_root(&mut snapshots[block_index]);
             update_parent_roots(&mut snapshots, &mut chain_segment_blobs);
             update_proposal_signatures(&mut snapshots, &harness);
@@ -1160,12 +1200,21 @@ async fn invalid_signature_deposit() {
             .as_ref()
             .clone()
             .deconstruct();
+        // Gloas removes legacy deposits. The list has a limit of zero, so there is no deposit
+        // signature to check.
+        if block.body().fork_name().gloas_enabled() {
+            assert!(
+                block.body_mut().deposits_push(deposit).is_err(),
+                "should not add a deposit to a gloas block"
+            );
+            return;
+        }
         block
             .body_mut()
             .deposits_push(deposit)
             .expect("should update deposit");
         snapshots[block_index].beacon_block =
-            Arc::new(SignedBeaconBlock::from_block(block, signature));
+            Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
         update_envelope_block_root(&mut snapshots[block_index]);
         update_parent_roots(&mut snapshots, &mut chain_segment_blobs);
         update_proposal_signatures(&mut snapshots, &harness);
@@ -1219,7 +1268,7 @@ async fn invalid_signature_exit() {
             })
             .expect("should update deposit");
         snapshots[block_index].beacon_block =
-            Arc::new(SignedBeaconBlock::from_block(block, signature));
+            Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap());
         update_envelope_block_root(&mut snapshots[block_index]);
         update_parent_roots(&mut snapshots, &mut chain_segment_blobs);
         update_proposal_signatures(&mut snapshots, &harness);
@@ -1337,7 +1386,7 @@ async fn block_gossip_verification() {
     *block.slot_mut() = expected_block_slot;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap())).await).into_block_error(),
             BlockError::FutureSlot {
                 present_slot,
                 block_slot,
@@ -1371,7 +1420,7 @@ async fn block_gossip_verification() {
     *block.slot_mut() = expected_finalized_slot;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap())).await).into_block_error(),
             BlockError::WouldRevertFinalizedSlot {
                 block_slot,
                 finalized_slot,
@@ -1401,10 +1450,9 @@ async fn block_gossip_verification() {
             unwrap_err(
                 harness
                     .chain
-                    .verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(
-                        block,
-                        junk_signature()
-                    )),)
+                    .verify_block_for_gossip(Arc::new(
+                        SignedBeaconBlock::from_block(block, junk_signature()).unwrap()
+                    ),)
                     .await
             )
             .into_block_error(),
@@ -1430,7 +1478,7 @@ async fn block_gossip_verification() {
     *block.parent_root_mut() = parent_root;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap())).await).into_block_error(),
             BlockError::ParentUnknown {parent_root: p, ..}
             if p == parent_root
         ),
@@ -1456,7 +1504,7 @@ async fn block_gossip_verification() {
     *block.parent_root_mut() = parent_root;
     assert!(
         matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
+            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap())).await).into_block_error(),
             BlockError::NotFinalizedDescendant { block_parent_root }
             if block_parent_root == parent_root
         ),
@@ -1491,31 +1539,33 @@ async fn block_gossip_verification() {
         harness.chain.genesis_validators_root,
         &harness.chain.spec,
     );
-    assert!(
-        matches!(
-            unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
-            BlockError::IncorrectBlockProposer {
-                block,
-                local_shuffling,
-            }
-            if block == other_proposer && local_shuffling == expected_proposer
-        ),
-        "should not import a block with the wrong proposer index"
-    );
-    // Check to ensure that we registered this is a valid block from this proposer.
-    assert!(
-        matches!(
-            unwrap_err(
+    // The proposal is stored even though the block fails, so the same block is received twice to
+    // check that it fails with the same error instead of being reported as known.
+    for attempt in ["first", "second"] {
+        assert!(
+            matches!(
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(block.clone())).await).into_block_error(),
+                BlockError::IncorrectBlockProposer {
+                    block,
+                    local_shuffling,
+                }
+                if block == other_proposer && local_shuffling == expected_proposer
+            ),
+            "should not import a block with the wrong proposer index on the {attempt} attempt"
+        );
+        // Check to ensure that we registered this is a valid block from this proposer.
+        assert!(
+            matches!(
                 harness
                     .chain
-                    .verify_block_for_gossip(Arc::new(block.clone()))
-                    .await
-            )
-            .into_block_error(),
-            BlockError::DuplicateImportStatusUnknown(_),
-        ),
-        "should register any valid signature against the proposer, even if the block failed later verification"
-    );
+                    .observed_block_producers
+                    .read()
+                    .proposer_has_been_observed(block.message(), block.canonical_root()),
+                Ok(SeenBlock::Duplicate),
+            ),
+            "should register any valid signature against the proposer, even if the block failed later verification"
+        );
+    }
 
     let block = chain_segment[block_index].beacon_block.clone();
     assert!(
@@ -1569,7 +1619,7 @@ async fn block_gossip_verification() {
             .unwrap();
         assert!(
             matches!(
-                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature))).await).into_block_error(),
+                unwrap_err(harness.chain.verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(block, signature).unwrap())).await).into_block_error(),
                 BlockError::InvalidBlobCount {
                     max_blobs_at_epoch,
                     block,
@@ -1577,49 +1627,6 @@ async fn block_gossip_verification() {
                 if max_blobs_at_epoch == kzg_commitments_len && block == kzg_commitments_len + 1
             ),
             "should not import a block with higher blob_kzg_commitment length than the max_blobs at epoch"
-        );
-    }
-
-    /*
-     * This test ensures that:
-     *
-     * We do not accept gloas blocks with a non-empty `deposits` list. Gloas removes legacy
-     * eth1 deposits, so the effective limit for this progressive list is zero.
-     */
-    let (mut block, signature) = chain_segment[block_index]
-        .beacon_block
-        .as_ref()
-        .clone()
-        .deconstruct();
-
-    if let BeaconBlock::Gloas(gloas_block) = &mut block {
-        let deposit = Deposit {
-            proof: ssz_types::FixedVector::default(),
-            data: DepositData {
-                pubkey: bls::PublicKeyBytes::empty(),
-                withdrawal_credentials: Hash256::ZERO,
-                amount: 0,
-                signature: bls::SignatureBytes::empty(),
-            },
-        };
-        gloas_block.body.deposits = ssz_types::ProgressiveVariableList::new(vec![deposit]).unwrap();
-        assert!(
-            matches!(
-                unwrap_err(
-                    harness
-                        .chain
-                        .verify_block_for_gossip(Arc::new(SignedBeaconBlock::from_block(
-                            block, signature
-                        )))
-                        .await
-                )
-                .into_block_error(),
-                BlockError::PerBlockProcessingError(BlockProcessingError::OperationListTooLong {
-                    kind: "deposits",
-                    ..
-                })
-            ),
-            "should not accept a gloas block with a non-empty deposits list"
         );
     }
 }
@@ -1751,12 +1758,16 @@ async fn verify_block_for_gossip_doppelganger_detection() {
             Attestation::Gloas(att) => {
                 attesting_indices_gloas::get_indexed_attestation_from_state(&state, att).unwrap()
             }
+            Attestation::Izar(att) => {
+                attesting_indices_izar::get_indexed_attestation_from_state(&state, att).unwrap()
+            }
         };
 
         for index in match indexed_attestation {
             IndexedAttestation::Base(att) => att.attesting_indices.into_iter(),
             IndexedAttestation::Electra(att) => att.attesting_indices.into_iter(),
             IndexedAttestation::Gloas(att) => att.attesting_indices.into_iter(),
+            IndexedAttestation::Izar(att) => att.attesting_indices.into_iter(),
         } {
             let index = index as usize;
 
@@ -2133,9 +2144,9 @@ async fn gloas_gossip_rejects_bid_not_building_on_parent(gloas_fork_epoch: Epoch
     let bad_hash = ExecutionBlockHash::repeat_byte(0xde);
     invalid_block
         .body_mut()
-        .signed_execution_payload_bid_gloas_mut()
+        .signed_execution_payload_bid_mut()
         .unwrap()
-        .message
+        .message_mut()
         .parent_block_hash = bad_hash;
     let invalid_block = Arc::new(harness.sign_beacon_block(invalid_block, &state));
 
@@ -2502,11 +2513,7 @@ async fn range_sync_block_new_gloas_accepts_matching_envelope() {
     else {
         return;
     };
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2541,12 +2548,8 @@ async fn range_sync_block_new_gloas_rejects_slot_mismatch() {
         return;
     };
 
-    envelope.message.payload.slot_number += 1;
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    envelope.message_mut().payload_mut().slot_number += 1;
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2566,12 +2569,8 @@ async fn range_sync_block_new_gloas_rejects_builder_index_mismatch() {
         return;
     };
 
-    envelope.message.builder_index += 1;
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    *envelope.message_mut().builder_index_mut() += 1;
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2591,12 +2590,8 @@ async fn range_sync_block_new_gloas_rejects_block_hash_mismatch() {
         return;
     };
 
-    envelope.message.payload.block_hash = ExecutionBlockHash::repeat_byte(0x22);
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    envelope.message_mut().payload_mut().block_hash = ExecutionBlockHash::repeat_byte(0x22);
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope =
         AvailableEnvelope::new(Arc::new(envelope), columns, bid, &custody_context).unwrap();
     let result = RangeSyncBlock::new_gloas(block.canonical_root(), block, Some(available_envelope));
@@ -2826,7 +2821,8 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
 
     let (mut block_message, signature) = block.deconstruct();
     *block_message.parent_root_mut() = Hash256::repeat_byte(0x42);
-    let checkpoint_block = Arc::new(SignedBeaconBlock::from_block(block_message, signature));
+    let checkpoint_block =
+        Arc::new(SignedBeaconBlock::from_block(block_message, signature).unwrap());
     let checkpoint_root = checkpoint_block.canonical_root();
 
     assert!(checkpoint_block.slot() <= finalized_slot);
@@ -2850,7 +2846,7 @@ async fn filter_chain_segment_keeps_checkpoint_gloas_block_by_split_root() {
     let bid = checkpoint_block
         .message()
         .body()
-        .signed_execution_payload_bid()
+        .execution_payload_bid()
         .unwrap();
     let columns = generate_data_column_sidecars_from_block(&checkpoint_block, &harness.chain.spec);
     let available_envelope = AvailableEnvelope::new(
@@ -3149,14 +3145,10 @@ async fn process_chain_segment_rejects_envelope_with_invalid_signature() {
     let mut envelope = envelope.unwrap();
 
     // Manually modify the envelope signature
-    envelope.signature = junk_signature();
+    *envelope.signature_bls_mut().unwrap() = junk_signature();
 
     let columns = generate_data_column_sidecars_from_block(&block, &harness.chain.spec);
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope = AvailableEnvelope::new(
         Arc::new(envelope),
         columns,
@@ -3218,11 +3210,7 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     );
     let envelope1 = chain_dump[0].execution_envelope.clone().unwrap();
     let columns1 = generate_data_column_sidecars_from_block(&block1, &harness.chain.spec);
-    let bid1 = block1
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid1 = block1.message().body().execution_payload_bid().unwrap();
     let available_envelope1 = AvailableEnvelope::new(
         envelope1,
         columns1,
@@ -3249,13 +3237,9 @@ async fn process_chain_segment_partial_import_with_invalid_envelope() {
     let mut envelope2 =
         SignedExecutionPayloadEnvelope::clone(chain_dump[1].execution_envelope.as_ref().unwrap());
     // modify the envelope signature to make the envelope invalid
-    envelope2.signature = junk_signature();
+    *envelope2.signature_bls_mut().unwrap() = junk_signature();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
-    let bid2 = block2
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid2 = block2.message().body().execution_payload_bid().unwrap();
     let available_envelope2 = AvailableEnvelope::new(
         Arc::new(envelope2),
         columns2,
@@ -3353,11 +3337,7 @@ async fn process_chain_segment_import_fails_without_parent_envelope() {
     );
     let envelope2 = chain_dump[1].execution_envelope.clone().unwrap();
     let columns2 = generate_data_column_sidecars_from_block(&block2, &harness.chain.spec);
-    let bid2 = block2
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid2 = block2.message().body().execution_payload_bid().unwrap();
     let available_envelope2 = AvailableEnvelope::new(
         envelope2,
         columns2,
@@ -3453,11 +3433,7 @@ async fn process_chain_segment_full_and_empty_transitions() {
 
     // block1 with envelope
     let columns1 = generate_data_column_sidecars_from_block(&block1, &harness.chain.spec);
-    let bid1 = block1
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid1 = block1.message().body().execution_payload_bid().unwrap();
     let available_envelope1 = AvailableEnvelope::new(
         envelope1,
         columns1,
@@ -3487,11 +3463,7 @@ async fn process_chain_segment_full_and_empty_transitions() {
     // block3 has a valid envelope.
     let envelope3 = envelope3.unwrap();
     let columns3 = generate_data_column_sidecars_from_block(&block3, &harness.chain.spec);
-    let bid3 = block3
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid3 = block3.message().body().execution_payload_bid().unwrap();
     let available_envelope3 = AvailableEnvelope::new(
         Arc::new(envelope3),
         columns3,
@@ -3578,11 +3550,7 @@ async fn process_chain_segment_rejects_envelope_with_invalid_columns() {
 
     let import_harness = get_harness(VALIDATOR_COUNT, NodeCustodyType::Supernode);
 
-    let bid = block
-        .message()
-        .body()
-        .signed_execution_payload_bid()
-        .unwrap();
+    let bid = block.message().body().execution_payload_bid().unwrap();
     let available_envelope = AvailableEnvelope::new(
         envelope,
         columns,

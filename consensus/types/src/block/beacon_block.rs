@@ -1,6 +1,6 @@
 use std::{fmt, marker::PhantomData};
 
-use bls::{AggregateSignature, PublicKeyBytes, SecretKey, Signature, SignatureBytes};
+use bls::{AggregateSignature, PublicKeyBytes, Signature, SignatureBytes};
 use context_deserialize::ContextDeserialize;
 use educe::Educe;
 use fixed_bytes::FixedBytesExtended;
@@ -14,30 +14,32 @@ use tree_hash_derive::TreeHash;
 use typenum::Unsigned;
 
 use crate::{
-    KzgCommitment, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidHeze,
+    KzgCommitment, SignedExecutionPayloadBidGloas, SignedExecutionPayloadBidIzar,
     attestation::{AttestationBase, AttestationData, IndexedAttestationBase},
     block::{
         BeaconBlockBodyAltair, BeaconBlockBodyBase, BeaconBlockBodyBellatrix,
         BeaconBlockBodyCapella, BeaconBlockBodyDeneb, BeaconBlockBodyElectra, BeaconBlockBodyFulu,
-        BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyRef, BeaconBlockBodyRefMut,
-        BeaconBlockHeader, SignedBeaconBlock, SignedBeaconBlockHeader,
+        BeaconBlockBodyGloas, BeaconBlockBodyHeze, BeaconBlockBodyIzar, BeaconBlockBodyRef,
+        BeaconBlockBodyRefMut, BeaconBlockHeader, BlockSecretKey, SignedBeaconBlock,
+        SignedBeaconBlockHeaderBase,
     },
     core::{ChainSpec, Domain, Epoch, EthSpec, Graffiti, Hash256, SignedRoot, Slot},
     deposit::{Deposit, DepositData},
     execution::{
         AbstractExecPayload, BlindedPayload, Eth1Data, ExecutionPayload, ExecutionRequestsElectra,
-        ExecutionRequestsGloas, FullPayload,
+        ExecutionRequestsGloas, ExecutionRequestsHeze, ExecutionRequestsIzar, FullPayload,
     },
     exit::{SignedVoluntaryExit, VoluntaryExit},
     fork::{Fork, ForkName, InconsistentFork, map_fork_name},
-    slashing::{AttesterSlashingBase, ProposerSlashing},
+    slashing::{AttesterSlashingBase, ProposerSlashingBase},
     state::BeaconStateError,
     sync_committee::SyncAggregate,
+    xmss_ext::VrfProof,
 };
 
 /// A block of the `BeaconChain`.
 #[superstruct(
-    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze),
+    variants(Base, Altair, Bellatrix, Capella, Deneb, Electra, Fulu, Gloas, Heze, Izar),
     variant_attributes(
         derive(
             Debug,
@@ -106,6 +108,8 @@ pub struct BeaconBlock<E: EthSpec, Payload: AbstractExecPayload<E> = FullPayload
     pub body: BeaconBlockBodyGloas<E, Payload>,
     #[superstruct(only(Heze), partial_getter(rename = "body_heze"))]
     pub body: BeaconBlockBodyHeze<E, Payload>,
+    #[superstruct(only(Izar), partial_getter(rename = "body_izar"))]
+    pub body: BeaconBlockBodyIzar<E, Payload>,
 }
 
 pub type BlindedBeaconBlock<E> = BeaconBlock<E, BlindedPayload<E>>;
@@ -162,6 +166,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
         // SSZ-identical, trying Heze first would mis-tag every Gloas block as Heze.
         BeaconBlockGloas::from_ssz_bytes(bytes)
             .map(BeaconBlock::Gloas)
+            .or_else(|_| BeaconBlockIzar::from_ssz_bytes(bytes).map(BeaconBlock::Izar))
             .or_else(|_| BeaconBlockFulu::from_ssz_bytes(bytes).map(BeaconBlock::Fulu))
             .or_else(|_| BeaconBlockElectra::from_ssz_bytes(bytes).map(BeaconBlock::Electra))
             .or_else(|_| BeaconBlockDeneb::from_ssz_bytes(bytes).map(BeaconBlock::Deneb))
@@ -212,9 +217,11 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
     }
 
     /// Signs `self`, producing a `SignedBeaconBlock`.
-    pub fn sign(
+    ///
+    /// For testing only: panics if the key cannot sign a block of this fork.
+    pub fn sign<'a>(
         self,
-        secret_key: &SecretKey,
+        secret_key: impl Into<BlockSecretKey<'a>>,
         fork: &Fork,
         genesis_validators_root: Hash256,
         spec: &ChainSpec,
@@ -226,8 +233,8 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlock<E, Payload> {
             genesis_validators_root,
         );
         let message = self.signing_root(domain);
-        let signature = secret_key.sign(message);
-        SignedBeaconBlock::from_block(self, signature)
+        let signature = secret_key.into().sign(message);
+        SignedBeaconBlock::from_block(self, signature).expect("the key has the type of the fork")
     }
 }
 
@@ -264,6 +271,7 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockRef<'a, E, Payl
             BeaconBlockRef::Fulu { .. } => ForkName::Fulu,
             BeaconBlockRef::Gloas { .. } => ForkName::Gloas,
             BeaconBlockRef::Heze { .. } => ForkName::Heze,
+            BeaconBlockRef::Izar { .. } => ForkName::Izar,
         }
     }
 
@@ -337,6 +345,14 @@ impl<'a, E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockRef<'a, E, Payl
                     .blob_kzg_commitments
                     .as_ref(),
             ),
+            BeaconBlockRef::Izar(block) => Some(
+                block
+                    .body
+                    .signed_execution_payload_bid
+                    .message
+                    .blob_kzg_commitments
+                    .as_ref(),
+            ),
         }
     }
 
@@ -391,7 +407,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBase<E, Payload> {
             body_root: Hash256::zero(),
         };
 
-        let signed_header = SignedBeaconBlockHeader {
+        let signed_header = SignedBeaconBlockHeaderBase {
             message: header,
             signature: Signature::empty(),
         };
@@ -411,7 +427,7 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> BeaconBlockBase<E, Payload> {
             amount: 0,
             signature: SignatureBytes::empty(),
         };
-        let proposer_slashing = ProposerSlashing {
+        let proposer_slashing = ProposerSlashingBase {
             signed_header_1: signed_header.clone(),
             signed_header_2: signed_header,
         };
@@ -749,22 +765,38 @@ impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockHeze
             state_root: Hash256::zero(),
             body: BeaconBlockBodyHeze {
                 randao_reveal: Signature::empty(),
-                eth1_data: Eth1Data {
-                    deposit_root: Hash256::zero(),
-                    block_hash: Hash256::zero(),
-                    deposit_count: 0,
-                },
                 graffiti: Graffiti::default(),
                 proposer_slashings: ProgressiveVariableList::empty(),
                 attester_slashings: ProgressiveVariableList::empty(),
                 attestations: ProgressiveVariableList::empty(),
-                deposits: ProgressiveVariableList::empty(),
                 voluntary_exits: ProgressiveVariableList::empty(),
                 sync_aggregate: SyncAggregate::empty(),
                 bls_to_execution_changes: ProgressiveVariableList::empty(),
-                parent_execution_requests: ExecutionRequestsGloas::default(),
-                signed_execution_payload_bid: SignedExecutionPayloadBidHeze::empty(),
+                parent_execution_requests: ExecutionRequestsHeze::default(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidGloas::empty(),
                 payload_attestations: ProgressiveVariableList::empty(),
+                _phantom: PhantomData,
+            },
+        }
+    }
+}
+
+impl<E: EthSpec, Payload: AbstractExecPayload<E>> EmptyBlock for BeaconBlockIzar<E, Payload> {
+    /// Returns an empty Izar block to be used during genesis.
+    fn empty(spec: &ChainSpec) -> Self {
+        BeaconBlockIzar {
+            slot: spec.genesis_slot,
+            proposer_index: 0,
+            parent_root: Hash256::zero(),
+            state_root: Hash256::zero(),
+            body: BeaconBlockBodyIzar {
+                randao_reveal: VrfProof::default(),
+                graffiti: Graffiti::default(),
+                proposer_slashings: ProgressiveVariableList::empty(),
+                attester_slashings: ProgressiveVariableList::empty(),
+                attestations: ProgressiveVariableList::empty(),
+                parent_execution_requests: ExecutionRequestsIzar::default(),
+                signed_execution_payload_bid: SignedExecutionPayloadBidIzar::empty(),
                 _phantom: PhantomData,
             },
         }
@@ -811,6 +843,28 @@ impl<E: EthSpec> From<BeaconBlockHeze<E, BlindedPayload<E>>>
         } = block;
 
         BeaconBlockHeze {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root,
+            body: body.into(),
+        }
+    }
+}
+
+impl<E: EthSpec> From<BeaconBlockIzar<E, BlindedPayload<E>>>
+    for BeaconBlockIzar<E, FullPayload<E>>
+{
+    fn from(block: BeaconBlockIzar<E, BlindedPayload<E>>) -> Self {
+        let BeaconBlockIzar {
+            slot,
+            proposer_index,
+            parent_root,
+            state_root,
+            body,
+        } = block;
+
+        BeaconBlockIzar {
             slot,
             proposer_index,
             parent_root,
@@ -904,6 +958,7 @@ impl_from!(BeaconBlockElectra, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |bod
 impl_from!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyFulu<_, _>| body.into());
 impl_from!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyGloas<_, _>| body.into());
 impl_from!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyHeze<_, _>| body.into());
+impl_from!(BeaconBlockIzar, <E, FullPayload<E>>, <E, BlindedPayload<E>>, |body: BeaconBlockBodyIzar<_, _>| body.into());
 
 // We can clone blocks with payloads to blocks without payloads, without cloning the payload.
 macro_rules! impl_clone_as_blinded {
@@ -940,6 +995,7 @@ impl_clone_as_blinded!(BeaconBlockElectra, <E, FullPayload<E>>, <E, BlindedPaylo
 impl_clone_as_blinded!(BeaconBlockFulu, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockGloas, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 impl_clone_as_blinded!(BeaconBlockHeze, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
+impl_clone_as_blinded!(BeaconBlockIzar, <E, FullPayload<E>>, <E, BlindedPayload<E>>);
 
 // A reference to a full beacon block can be cloned into a blinded beacon block, without cloning the
 // execution payload.
@@ -1099,6 +1155,19 @@ mod tests {
 
         let inner_block = BeaconBlockHeze::arbitrary(&mut u).unwrap();
         let block = BeaconBlock::Heze(inner_block.clone());
+
+        test_ssz_tree_hash_pair_with(&block, &inner_block, |bytes| {
+            BeaconBlock::from_ssz_bytes(bytes, spec)
+        });
+    }
+
+    #[test]
+    fn roundtrip_izar_block() {
+        let mut u = crate::test_utils::test_unstructured();
+        let spec = &ForkName::Izar.make_genesis_spec(Spec::default_spec());
+
+        let inner_block = BeaconBlockIzar::arbitrary(&mut u).unwrap();
+        let block = BeaconBlock::Izar(inner_block.clone());
 
         test_ssz_tree_hash_pair_with(&block, &inner_block, |bytes| {
             BeaconBlock::from_ssz_bytes(bytes, spec)
